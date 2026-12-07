@@ -217,4 +217,15 @@ impl TestAuthHarness {
             .with_auth(self.validator());
         build_router_with_state(&self.config, state)
     }
+
+    pub fn router_with_pool_and_redeem_quota(
+        &self,
+        pool: PgPool,
+        quota: governor::Quota,
+    ) -> axum::Router {
+        let state = AppState::with_pool(pool, self.config.db_pool.health_check_timeout)
+            .with_auth(self.validator())
+            .with_redeem_quota(quota);
+        build_router_with_state(&self.config, state)
+    }
 }

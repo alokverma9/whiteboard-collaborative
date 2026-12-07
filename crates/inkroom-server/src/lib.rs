@@ -6,8 +6,13 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod authz;
+pub mod boards;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod members;
 pub mod server;
+pub mod share_links;
 pub mod telemetry;
+pub mod validation;

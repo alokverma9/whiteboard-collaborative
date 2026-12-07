@@ -150,6 +150,15 @@ pub enum AppError {
         detail: Cow<'static, str>,
     },
 
+    /// Rate limit exceeded (`429 rate_limited`) with `Retry-After` seconds.
+    #[error("RateLimited({retry_after_secs}s): {detail}")]
+    RateLimited {
+        /// Seconds until caller should retry.
+        retry_after_secs: u64,
+        /// Safe detail message.
+        detail: Cow<'static, str>,
+    },
+
     /// Unexpected internal error; logged server-side and redacted from clients (S-05).
     #[error("internal server error")]
     Internal(#[from] anyhow::Error),
@@ -174,15 +183,36 @@ impl AppError {
         Self::new(ErrorCode::MethodNotAllowed, detail)
     }
 
-    fn into_pending(self) -> PendingProblem {
+    /// Construct a `429 rate_limited` error with a `Retry-After` header value in seconds.
+    pub fn rate_limited(retry_after_secs: u64, detail: impl Into<Cow<'static, str>>) -> Self {
+        Self::RateLimited {
+            retry_after_secs: retry_after_secs.max(1),
+            detail: detail.into(),
+        }
+    }
+
+    fn into_pending(self) -> (PendingProblem, Option<u64>) {
         match self {
-            Self::Client { code, detail } => PendingProblem { code, detail },
+            Self::Client { code, detail } => (PendingProblem { code, detail }, None),
+            Self::RateLimited {
+                retry_after_secs,
+                detail,
+            } => (
+                PendingProblem {
+                    code: ErrorCode::RateLimited,
+                    detail,
+                },
+                Some(retry_after_secs),
+            ),
             Self::Internal(err) => {
                 tracing::error!(error = %err, "internal server error");
-                PendingProblem {
-                    code: ErrorCode::Internal,
-                    detail: Cow::Borrowed("An internal error occurred."),
-                }
+                (
+                    PendingProblem {
+                        code: ErrorCode::Internal,
+                        detail: Cow::Borrowed("An internal error occurred."),
+                    },
+                    None,
+                )
             }
         }
     }
@@ -190,8 +220,14 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let pending = self.into_pending();
-        build_problem_response(pending.code, pending.detail, "unknown")
+        let (pending, retry_after_secs) = self.into_pending();
+        let mut res = build_problem_response(pending.code, pending.detail, "unknown");
+        if let Some(secs) = retry_after_secs
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            res.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        res
     }
 }
 

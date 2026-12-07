@@ -1,5 +1,6 @@
 //! HTTP router, operational/static endpoints, and security middleware layers.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::{
@@ -8,8 +9,9 @@ use axum::{
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::Response,
-    routing::get,
+    routing::{delete, get, post, put},
 };
+use governor::{Quota, RateLimiter};
 use inkroom_core::{
     ids::UserId,
     plans::{PlanLimits, PlanTier, all_plans},
@@ -32,12 +34,20 @@ use tower_http::{
 
 use crate::{
     auth::{AuthUser, JwksClient, JwksConfig, JwtValidator},
+    boards::{create_board, delete_board, get_board, list_boards, patch_board},
     config::Config,
     error::{
         AppError, ErrorCode, fallback_404, fallback_405, handle_panic, normalize_problem_responses,
     },
+    members::{delete_member, list_members, put_member},
+    share_links::{
+        RedeemRateLimiter, create_share_link, default_redeem_limiter, list_share_links,
+        redeem_share_link, revoke_share_link,
+    },
     telemetry::{SafeMakeRequestId, X_REQUEST_ID, redact_uri, sensitive_header_list},
 };
+
+const DEFAULT_PUBLIC_APP_ORIGIN: &str = "http://localhost:5173";
 
 /// Shared application state attached to HTTP route handlers.
 #[derive(Clone)]
@@ -45,6 +55,8 @@ pub struct AppState {
     db_pool: Option<PgPool>,
     health_check_timeout: Duration,
     auth: Option<JwtValidator>,
+    public_app_origin: String,
+    redeem_limiter: Arc<RedeemRateLimiter>,
 }
 
 impl AppState {
@@ -54,6 +66,8 @@ impl AppState {
             db_pool: Some(db_pool),
             health_check_timeout,
             auth: None,
+            public_app_origin: DEFAULT_PUBLIC_APP_ORIGIN.to_owned(),
+            redeem_limiter: default_redeem_limiter(),
         }
     }
 
@@ -63,6 +77,8 @@ impl AppState {
             db_pool: Some(db_pool),
             health_check_timeout: config.db_pool.health_check_timeout,
             auth: build_validator_from_config(config),
+            public_app_origin: resolve_public_app_origin(config),
+            redeem_limiter: default_redeem_limiter(),
         }
     }
 
@@ -73,14 +89,37 @@ impl AppState {
         self
     }
 
+    /// Override the share-link redeem rate-limit quota (used in integration tests).
+    #[must_use]
+    pub fn with_redeem_quota(mut self, quota: Quota) -> Self {
+        self.redeem_limiter = Arc::new(RateLimiter::keyed(quota));
+        self
+    }
+
     /// Return the configured [`PgPool`], if initialized.
     pub fn db_pool(&self) -> Option<&PgPool> {
         self.db_pool.as_ref()
     }
 
+    /// Return the configured [`PgPool`] or a `503 busy` error if uninitialized.
+    pub fn require_pool(&self) -> Result<&PgPool, AppError> {
+        self.db_pool()
+            .ok_or_else(|| AppError::new(ErrorCode::Busy, "Database pool is not initialized."))
+    }
+
     /// Return the configured [`JwtValidator`], if Clerk auth is configured.
     pub fn auth(&self) -> Option<&JwtValidator> {
         self.auth.as_ref()
+    }
+
+    /// Return the public frontend origin (without trailing slash) used to build share URLs.
+    pub fn public_app_origin(&self) -> &str {
+        &self.public_app_origin
+    }
+
+    /// Return the per-user rate limiter for share-link redemptions.
+    pub fn redeem_limiter(&self) -> &RedeemRateLimiter {
+        &self.redeem_limiter
     }
 
     fn from_config_lazy(config: &Config) -> Self {
@@ -96,8 +135,21 @@ impl AppState {
             db_pool,
             health_check_timeout: config.db_pool.health_check_timeout,
             auth: build_validator_from_config(config),
+            public_app_origin: resolve_public_app_origin(config),
+            redeem_limiter: default_redeem_limiter(),
         }
     }
+}
+
+fn resolve_public_app_origin(config: &Config) -> String {
+    config
+        .allowed_origins
+        .first()
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(
+            || DEFAULT_PUBLIC_APP_ORIGIN.to_owned(),
+            |s| s.trim_end_matches('/').to_owned(),
+        )
 }
 
 fn build_validator_from_config(config: &Config) -> Option<JwtValidator> {
@@ -182,18 +234,41 @@ pub fn build_router_with_extra(
     )
 }
 
+fn build_api_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/api/v1/plans", get(get_plans))
+        .route("/api/v1/me", get(get_me))
+        .route("/api/v1/boards", get(list_boards).post(create_board))
+        .route(
+            "/api/v1/boards/{id}",
+            get(get_board).patch(patch_board).delete(delete_board),
+        )
+        .route("/api/v1/boards/{id}/members", get(list_members))
+        .route(
+            "/api/v1/boards/{id}/members/{userId}",
+            put(put_member).delete(delete_member),
+        )
+        .route(
+            "/api/v1/boards/{id}/share-links",
+            post(create_share_link).get(list_share_links),
+        )
+        .route(
+            "/api/v1/boards/{id}/share-links/{linkId}",
+            delete(revoke_share_link),
+        )
+        .route("/api/v1/share-links/redeem", post(redeem_share_link))
+        .with_state(state)
+}
+
 fn build_router_with_pool_and_extra(
     config: &Config,
     state: AppState,
     extra_http: Option<Router>,
     extra_ws: Option<Router>,
 ) -> Router {
-    let mut http_routes = Router::new()
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/api/v1/plans", get(get_plans))
-        .route("/api/v1/me", get(get_me))
-        .with_state(state);
+    let mut http_routes = build_api_router(state);
 
     if let Some(extra_router) = extra_http {
         http_routes = http_routes.merge(extra_router);

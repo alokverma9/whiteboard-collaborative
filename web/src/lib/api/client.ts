@@ -1,0 +1,246 @@
+import type { z } from "zod";
+import {
+  BoardSchema,
+  ListBoardsResponseSchema,
+  MeResponseSchema,
+  PlansResponseSchema,
+  ProblemDetailsSchema,
+  type Board,
+  type BoardScope,
+  type ListBoardsResponse,
+  type MeResponse,
+  type PlansResponse,
+} from "./types";
+
+export interface ApiErrorInit {
+  status: number;
+  code: string;
+  detail: string;
+  requestId?: string;
+  retryAfterSeconds?: number;
+  isNetworkError?: boolean;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+  readonly detail: string;
+  readonly requestId: string | undefined;
+  readonly retryAfterSeconds: number | undefined;
+  readonly isNetworkError: boolean;
+
+  constructor(init: ApiErrorInit) {
+    super(init.detail);
+    this.name = "ApiError";
+    this.status = init.status;
+    this.code = init.code;
+    this.detail = init.detail;
+    this.requestId = init.requestId;
+    this.retryAfterSeconds = init.retryAfterSeconds;
+    this.isNetworkError = init.isNetworkError ?? false;
+  }
+}
+
+export type GetTokenFn = () => Promise<string | null>;
+
+export interface ApiClientConfig {
+  baseUrl: string;
+  getToken: GetTokenFn;
+  fetchImpl?: typeof fetch;
+}
+
+export interface RequestOptions {
+  auth?: boolean;
+  method?: "GET" | "POST" | "PATCH" | "PUT" | "DELETE";
+  body?: unknown;
+  signal?: AbortSignal;
+}
+
+function parseRetryAfter(headerValue: string | null): number | undefined {
+  if (headerValue === null) {
+    return undefined;
+  }
+  const parsed = Number.parseInt(headerValue, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+async function parseErrorResponse(response: Response): Promise<ApiError> {
+  const retryAfterSeconds = parseRetryAfter(response.headers.get("Retry-After"));
+  const fallbackRequestId = response.headers.get("X-Request-Id") ?? undefined;
+
+  let rawBody: unknown = null;
+  try {
+    const text = await response.text();
+    if (text.length > 0) {
+      rawBody = JSON.parse(text) as unknown;
+    }
+  } catch {
+    rawBody = null;
+  }
+
+  const parsedProblem = ProblemDetailsSchema.safeParse(rawBody);
+  if (parsedProblem.success) {
+    return new ApiError({
+      status: parsedProblem.data.status,
+      code: parsedProblem.data.code,
+      detail: parsedProblem.data.detail,
+      requestId: parsedProblem.data.requestId,
+      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    });
+  }
+
+  return new ApiError({
+    status: response.status,
+    code: response.status === 401 ? "unauthenticated" : "internal",
+    detail: response.statusText || "Request failed.",
+    ...(fallbackRequestId !== undefined ? { requestId: fallbackRequestId } : {}),
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+  });
+}
+
+export interface ApiClient {
+  getPlans: (signal?: AbortSignal) => Promise<PlansResponse>;
+  getMe: (signal?: AbortSignal) => Promise<MeResponse>;
+  listBoards: (
+    params: { scope: BoardScope; limit?: number; cursor?: string | null },
+    signal?: AbortSignal,
+  ) => Promise<ListBoardsResponse>;
+  createBoard: (title: string) => Promise<Board>;
+  renameBoard: (boardId: string, title: string) => Promise<Board>;
+  deleteBoard: (boardId: string) => Promise<void>;
+}
+
+export function normalizeBaseUrl(rawUrl: string | undefined): string {
+  const trimmed = (rawUrl ?? "http://localhost:8080").trim();
+  return trimmed.replace(/\/+$/, "");
+}
+
+export function createApiClient({
+  baseUrl,
+  getToken,
+  fetchImpl = fetch,
+}: ApiClientConfig): ApiClient {
+  const normalizedBase = normalizeBaseUrl(baseUrl);
+
+  async function requestRaw(path: string, options: RequestOptions = {}): Promise<Response> {
+    const { auth = true, method = "GET", body, signal } = options;
+    const headers = new Headers();
+    headers.set("Accept", "application/json");
+
+    if (auth) {
+      const token = await getToken();
+      if (token === null || token.length === 0) {
+        throw new ApiError({
+          status: 401,
+          code: "unauthenticated",
+          detail: "Authentication token unavailable.",
+        });
+      }
+      headers.set("Authorization", `Bearer ${token}`);
+    }
+
+    let serializedBody: string | undefined;
+    if (body !== undefined) {
+      headers.set("Content-Type", "application/json");
+      serializedBody = JSON.stringify(body);
+    }
+
+    let response: Response;
+    try {
+      response = await fetchImpl(`${normalizedBase}${path}`, {
+        method,
+        headers,
+        ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+        ...(signal !== undefined ? { signal } : {}),
+      });
+    } catch (error) {
+      if (error instanceof DOMException && error.name === "AbortError") {
+        throw error;
+      }
+      throw new ApiError({
+        status: 0,
+        code: "network_error",
+        detail: "Unable to reach server.",
+        isNetworkError: true,
+      });
+    }
+
+    if (!response.ok) {
+      throw await parseErrorResponse(response);
+    }
+
+    return response;
+  }
+
+  async function requestJson<T>(
+    path: string,
+    schema: z.ZodType<T>,
+    options: RequestOptions = {},
+  ): Promise<T> {
+    const response = await requestRaw(path, options);
+    let json: unknown;
+    try {
+      json = (await response.json()) as unknown;
+    } catch {
+      throw new ApiError({
+        status: response.status,
+        code: "invalid_response",
+        detail: "Server returned malformed JSON.",
+      });
+    }
+
+    const parsed = schema.safeParse(json);
+    if (!parsed.success) {
+      throw new ApiError({
+        status: response.status,
+        code: "invalid_response",
+        detail: "Server response failed schema validation.",
+      });
+    }
+    return parsed.data;
+  }
+
+  return {
+    getPlans: (signal) =>
+      requestJson("/api/v1/plans", PlansResponseSchema, {
+        auth: false,
+        ...(signal !== undefined ? { signal } : {}),
+      }),
+    getMe: (signal) =>
+      requestJson("/api/v1/me", MeResponseSchema, {
+        auth: true,
+        ...(signal !== undefined ? { signal } : {}),
+      }),
+    listBoards: ({ scope, limit = 20, cursor }, signal) => {
+      const search = new URLSearchParams({
+        scope,
+        limit: String(limit),
+      });
+      if (cursor !== undefined && cursor !== null && cursor.length > 0) {
+        search.set("cursor", cursor);
+      }
+      return requestJson(`/api/v1/boards?${search.toString()}`, ListBoardsResponseSchema, {
+        auth: true,
+        ...(signal !== undefined ? { signal } : {}),
+      });
+    },
+    createBoard: (title) =>
+      requestJson("/api/v1/boards", BoardSchema, {
+        auth: true,
+        method: "POST",
+        body: { title },
+      }),
+    renameBoard: (boardId, title) =>
+      requestJson(`/api/v1/boards/${encodeURIComponent(boardId)}`, BoardSchema, {
+        auth: true,
+        method: "PATCH",
+        body: { title },
+      }),
+    deleteBoard: async (boardId) => {
+      await requestRaw(`/api/v1/boards/${encodeURIComponent(boardId)}`, {
+        auth: true,
+        method: "DELETE",
+      });
+    },
+  };
+}

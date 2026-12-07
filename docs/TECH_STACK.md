@@ -46,7 +46,7 @@ held across `.await`, Supabase Realtime/Storage/Auth, shelling out to headless C
 | Primitives | Radix UI + `lucide-react` icons | latest |
 | Server state | TanStack Query | 5 |
 | UI state | Zustand | 5 |
-| Auth | `@clerk/clerk-react` | latest |
+| Auth | `@clerk/react` | 6.x |
 | CRDT | `yjs`, `y-protocols`, `y-indexeddb` | 13.6.x |
 | Validation | `zod` (validate every remote object before render) | latest |
 | Spatial index | `rbush` | 4.x |

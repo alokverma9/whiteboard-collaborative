@@ -1,0 +1,73 @@
+import { z } from "zod";
+
+export const PlanTierSchema = z.enum(["free", "pro", "team", "enterprise"]);
+export type PlanTier = z.infer<typeof PlanTierSchema>;
+
+export const ExportFormatSchema = z.enum(["png", "svg", "pdf"]);
+export type ExportFormat = z.infer<typeof ExportFormatSchema>;
+
+export const PlanLimitsSchema = z.object({
+  tier: PlanTierSchema,
+  maxBoards: z.number().int().nonnegative().nullable(),
+  maxCollaboratorsPerBoard: z.number().int().nonnegative().nullable(),
+  maxObjectsPerBoard: z.number().int().nonnegative().nullable(),
+  maxDocBytes: z.number().int().nonnegative(),
+  exportFormats: z.array(ExportFormatSchema),
+  versionHistoryDays: z.number().int().nonnegative().nullable(),
+  workspacesEnabled: z.boolean(),
+  configurable: z.boolean(),
+});
+export type PlanLimits = z.infer<typeof PlanLimitsSchema>;
+
+export const PlansResponseSchema = z.object({
+  plans: z.array(PlanLimitsSchema),
+});
+export type PlansResponse = z.infer<typeof PlansResponseSchema>;
+
+export const MeResponseSchema = z.object({
+  id: z.uuid(),
+  displayName: z.string(),
+  avatarUrl: z.string().nullable(),
+  plan: PlanTierSchema,
+  boardCount: z.number().int().nonnegative(),
+  limits: PlanLimitsSchema,
+});
+export type MeResponse = z.infer<typeof MeResponseSchema>;
+
+export const BoardVisibilitySchema = z.enum(["private", "link_read", "link_write"]);
+export type BoardVisibility = z.infer<typeof BoardVisibilitySchema>;
+
+export const RoleSchema = z.enum(["owner", "admin", "editor", "viewer"]);
+export type Role = z.infer<typeof RoleSchema>;
+
+export const BoardSchema = z.object({
+  id: z.uuid(),
+  title: z.string(),
+  visibility: BoardVisibilitySchema,
+  ownerId: z.uuid(),
+  workspaceId: z.uuid().nullable(),
+  myRole: RoleSchema,
+  objectCount: z.number().int().nonnegative(),
+  updatedAt: z.string(),
+  createdAt: z.string(),
+});
+export type Board = z.infer<typeof BoardSchema>;
+
+export const ListBoardsResponseSchema = z.object({
+  items: z.array(BoardSchema),
+  nextCursor: z.string().nullable(),
+});
+export type ListBoardsResponse = z.infer<typeof ListBoardsResponseSchema>;
+
+export const BoardScopeSchema = z.enum(["all", "owned", "shared"]);
+export type BoardScope = z.infer<typeof BoardScopeSchema>;
+
+export const ProblemDetailsSchema = z.object({
+  type: z.string(),
+  title: z.string(),
+  status: z.number().int(),
+  code: z.string(),
+  detail: z.string(),
+  requestId: z.string(),
+});
+export type ProblemDetails = z.infer<typeof ProblemDetailsSchema>;

@@ -68,3 +68,7 @@ pre-apply; object-count check post-apply disconnects the offender and makes the 
 and `REVOKE ALL` statements rather than inserting `0004` out-of-order or editing the already-applied `0005_rls.sql`.
 Why: `sqlx::migrate!` enforces monotonic version order and checksum immutability on applied migrations. Trade-off: migration
 numbers shift by one from the initial `0004..0008` draft (`0007+` in P14/P17).
+
+**D-023 — Use `@clerk/react` (Core 3) instead of deprecated `@clerk/clerk-react`** · Accepted · 2026-12-08 ·
+`web/package.json` uses `@clerk/react` (`6.x`) rather than `@clerk/clerk-react` (`5.x`), while pinning `react-router` to `7.x` per `TECH_STACK.md`.
+Why: `@clerk/clerk-react` is officially deprecated in favor of `@clerk/react` and pulls `@clerk/shared@3.x` with a `postinstall` script blocked by `pnpm@12` build-script policies; `@clerk/react` supports React 19 natively with no install scripts. Trade-off: uses Core 3 components (`<Show when="signed-in">`) instead of Core 2 `<SignedIn>`.

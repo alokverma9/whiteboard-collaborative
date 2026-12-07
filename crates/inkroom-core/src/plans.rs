@@ -2,7 +2,12 @@
 //!
 //! See `docs/PRD.md` §5 and `docs/ARCHITECTURE.md` §8 for authoritative defaults.
 
+use std::fmt;
+use std::str::FromStr;
+
 use serde::{Deserialize, Serialize};
+
+use crate::board::ParseEnumError;
 
 /// Supported export formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -60,6 +65,16 @@ impl PlanTier {
         [Self::Free, Self::Pro, Self::Team, Self::Enterprise]
     }
 
+    /// Canonical lowercase database/wire string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Free => "free",
+            Self::Pro => "pro",
+            Self::Team => "team",
+            Self::Enterprise => "enterprise",
+        }
+    }
+
     /// Returns the canonical static limits for this plan tier.
     pub fn limits(self) -> PlanLimits {
         match self {
@@ -108,6 +123,37 @@ impl PlanTier {
                 configurable: true,
             },
         }
+    }
+}
+
+impl fmt::Display for PlanTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for PlanTier {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "free" => Ok(Self::Free),
+            "pro" => Ok(Self::Pro),
+            "team" => Ok(Self::Team),
+            "enterprise" => Ok(Self::Enterprise),
+            _ => Err(ParseEnumError {
+                kind: "plan_tier",
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+impl TryFrom<&str> for PlanTier {
+    type Error = ParseEnumError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
     }
 }
 

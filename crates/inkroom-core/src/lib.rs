@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod board;
+pub mod ids;
 pub mod plans;
 
 /// Returns the crate version string for smoke checks.

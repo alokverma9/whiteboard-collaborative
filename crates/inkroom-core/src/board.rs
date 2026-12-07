@@ -1,10 +1,16 @@
-//! Board domain types (`Role`, `BoardVisibility`).
+//! Board domain types (`Role`, `Action`, `can`, `BoardVisibility`, title normalization).
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
+
+use crate::ids::UserId;
+
+/// Maximum length of a board title in Unicode scalar values (matches DB `char_length` check).
+pub const MAX_BOARD_TITLE_CHARS: usize = 120;
 
 /// Error returned when parsing a domain enum from a string fails.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -29,6 +35,11 @@ pub enum Role {
 }
 
 impl Role {
+    /// All collaborator roles ordered from least to greatest privilege.
+    pub const fn all() -> [Self; 3] {
+        [Self::Viewer, Self::Editor, Self::Owner]
+    }
+
     /// Canonical lowercase database/wire string representation.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -37,6 +48,159 @@ impl Role {
             Self::Owner => "owner",
         }
     }
+
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Viewer => 0,
+            Self::Editor => 1,
+            Self::Owner => 2,
+        }
+    }
+
+    /// Returns `true` if `self` has at least the privileges of `required`.
+    pub const fn is_at_least(self, required: Self) -> bool {
+        self.rank() >= required.rank()
+    }
+}
+
+/// Non-owner collaborator role assignable via membership API or share links.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollaboratorRole {
+    /// Read-only participant.
+    Viewer,
+    /// Can edit board contents and create manual versions.
+    Editor,
+}
+
+impl CollaboratorRole {
+    /// Convert to the unified board [`Role`].
+    pub const fn into_role(self) -> Role {
+        match self {
+            Self::Viewer => Role::Viewer,
+            Self::Editor => Role::Editor,
+        }
+    }
+
+    /// Canonical lowercase database/wire string representation.
+    pub const fn as_str(self) -> &'static str {
+        self.into_role().as_str()
+    }
+}
+
+impl From<CollaboratorRole> for Role {
+    fn from(value: CollaboratorRole) -> Self {
+        value.into_role()
+    }
+}
+
+/// Board authorization action checked by [`can`] (`docs/ARCHITECTURE.md` §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    /// View board metadata, members, and receive live updates/presence.
+    View,
+    /// Send CRDT document updates.
+    EditContent,
+    /// Send ephemeral presence and cursor updates.
+    SendPresence,
+    /// Rename the board or change its visibility.
+    UpdateMetadata,
+    /// Manage board members and share links.
+    ManageMembers,
+    /// Soft-delete the board.
+    DeleteBoard,
+    /// Export the board (format entitlement checked separately via [`crate::plans`]).
+    Export,
+    /// Create a named version checkpoint (plan entitlement checked separately).
+    CreateVersion,
+    /// Restore a previous version (plan entitlement checked separately).
+    RestoreVersion,
+}
+
+impl Action {
+    /// All board actions defined in the authorization matrix.
+    pub const fn all() -> [Self; 9] {
+        [
+            Self::View,
+            Self::EditContent,
+            Self::SendPresence,
+            Self::UpdateMetadata,
+            Self::ManageMembers,
+            Self::DeleteBoard,
+            Self::Export,
+            Self::CreateVersion,
+            Self::RestoreVersion,
+        ]
+    }
+}
+
+/// Pure server-side ACL matrix (`docs/ARCHITECTURE.md` §6).
+pub const fn can(role: Role, action: Action) -> bool {
+    match role {
+        Role::Owner => true,
+        Role::Editor => matches!(
+            action,
+            Action::View
+                | Action::EditContent
+                | Action::SendPresence
+                | Action::Export
+                | Action::CreateVersion
+        ),
+        Role::Viewer => matches!(action, Action::View | Action::SendPresence | Action::Export),
+    }
+}
+
+/// Returns `true` if `actor` may remove `target` from a board's membership list.
+///
+/// The board owner can never be removed or self-leave (boards always keep exactly one owner).
+/// Any non-owner member may remove themselves (self-leave), and an owner may remove any non-owner.
+pub fn can_remove_member(
+    actor_role: Role,
+    actor_id: UserId,
+    target_role: Role,
+    target_id: UserId,
+) -> bool {
+    if matches!(target_role, Role::Owner) {
+        return false;
+    }
+    can(actor_role, Action::ManageMembers) || actor_id == target_id
+}
+
+/// Validation failure returned by [`normalize_board_title`].
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum TitleError {
+    /// Title is empty after trimming whitespace.
+    #[error("title must not be empty")]
+    Empty,
+    /// Title exceeds [`MAX_BOARD_TITLE_CHARS`] characters.
+    #[error("title must be at most {max} characters")]
+    TooLong {
+        /// Maximum allowed character count.
+        max: usize,
+    },
+    /// Title contains disallowed control characters.
+    #[error("title must not contain control characters")]
+    ControlCharacters,
+}
+
+/// Normalize a user-supplied board title using Unicode NFC, trim whitespace,
+/// reject control characters, and enforce `1..=120` character bounds (`S-13`).
+pub fn normalize_board_title(raw: &str) -> Result<String, TitleError> {
+    let normalized: String = raw.nfc().collect();
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err(TitleError::Empty);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(TitleError::ControlCharacters);
+    }
+    if trimmed.chars().count() > MAX_BOARD_TITLE_CHARS {
+        return Err(TitleError::TooLong {
+            max: MAX_BOARD_TITLE_CHARS,
+        });
+    }
+    Ok(trimmed.to_owned())
 }
 
 impl fmt::Display for Role {

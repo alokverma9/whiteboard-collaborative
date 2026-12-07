@@ -162,6 +162,51 @@ pub fn all_plans() -> Vec<PlanLimits> {
     PlanTier::all().into_iter().map(PlanTier::limits).collect()
 }
 
+/// Resolve the effective plan for a board (`docs/DATABASE_SCHEMA.md`:
+/// `workspace.plan` when `board.workspace_id` is present, otherwise `owner.plan`).
+pub const fn effective_plan(owner_plan: PlanTier, workspace_plan: Option<PlanTier>) -> PlanTier {
+    match workspace_plan {
+        Some(plan) => plan,
+        None => owner_plan,
+    }
+}
+
+impl PlanTier {
+    /// Numeric ordering of plan tiers from lowest (`Free`) to highest (`Enterprise`).
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Free => 0,
+            Self::Pro => 1,
+            Self::Team => 2,
+            Self::Enterprise => 3,
+        }
+    }
+}
+
+impl PlanLimits {
+    /// Returns `true` if `current_owned_boards` is strictly below `max_boards` (or unlimited).
+    pub fn allows_board_creation(&self, current_owned_boards: u64) -> bool {
+        self.max_boards
+            .is_none_or(|max| current_owned_boards < u64::from(max))
+    }
+
+    /// Returns `true` if `current_collaborators` is strictly below `max_collaborators_per_board` (or unlimited).
+    pub fn allows_collaborator(&self, current_collaborators: u64) -> bool {
+        self.max_collaborators_per_board
+            .is_none_or(|max| current_collaborators < u64::from(max))
+    }
+
+    /// Returns `true` if `format` is enabled for this plan.
+    pub fn allows_export(&self, format: ExportFormat) -> bool {
+        self.export_formats.contains(&format)
+    }
+
+    /// Returns `true` if version history is enabled on this plan (fixed retention or configurable).
+    pub const fn has_version_history(&self) -> bool {
+        self.version_history_days.is_some() || self.configurable
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,40 @@
+# Local-only AI/agent governance files
 AGENTS.md
 HUMAN_APPROVAL.md
 TASKS.md
 TRACK.md
+CLAUDE.md
+.agent/
+.claude/
+.agents/
+.cursor/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Build outputs & caches
+target/
+node_modules/
+dist/
+coverage/
+.data/
+.turbo/
+
+# Logs, keys & local databases
+*.log
+*.pem
+*.key
+*.sqlite
+*.sqlite3
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+
+# Test & profiling artifacts
+playwright-report/
+test-results/
+flamegraph*.svg
+*.heapprofile

@@ -90,6 +90,7 @@ export const PRICING_CONTENT = {
   heading: "Pricing",
   subheading: "Simple plans with clear limits. Start free and upgrade when your team grows.",
   note: "Billing runs in Stripe test mode in this demo. No real charges are made.",
+  loadingPlans: "Loading plans",
   tiers: {
     free: {
       name: "Free",
@@ -142,6 +143,8 @@ export const PRICING_CONTENT = {
 
 export const DASHBOARD_CONTENT = {
   title: "Your boards",
+  loadingBoards: "Loading boards",
+  loadMore: "Load more",
   tabs: {
     all: "All",
     owned: "Owned by me",

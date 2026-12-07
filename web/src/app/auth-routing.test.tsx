@@ -1,10 +1,16 @@
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it } from "vitest";
+import { BoardPlaceholderPage } from "../features/editor/board-placeholder-page";
 import type { AuthSession } from "../lib/auth/auth-context";
 import { AuthProvider } from "../lib/auth/clerk-auth-provider";
-import { AUTH_CONTENT } from "../lib/content/strings";
+import {
+  AUTH_CONTENT,
+  EDITOR_PLACEHOLDER_CONTENT,
+  NOT_FOUND_CONTENT,
+} from "../lib/content/strings";
 import { SignInPage } from "./auth-pages";
+import { NotFoundPage } from "./not-found-page";
 import { ProtectedRoute } from "./protected-route";
 
 function renderWithAuth(session: AuthSession, initialPath: string) {
@@ -15,7 +21,9 @@ function renderWithAuth(session: AuthSession, initialPath: string) {
           <Route path="/sign-in/*" element={<SignInPage />} />
           <Route element={<ProtectedRoute />}>
             <Route path="/boards" element={<h1>Boards dashboard</h1>} />
+            <Route path="/b/:id" element={<BoardPlaceholderPage />} />
           </Route>
+          <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </MemoryRouter>
     </AuthProvider>,
@@ -76,5 +84,31 @@ describe("ProtectedRoute & auth pages", () => {
     );
 
     expect(screen.getByLabelText("Loading your workspace...")).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("renders /b/:id placeholder for valid UUID and 404 for invalid UUID or unknown route", () => {
+    const signedIn: AuthSession = {
+      isConfigured: false,
+      isLoaded: true,
+      isSignedIn: true,
+      userId: "user-1",
+      displayName: "Ada Lovelace",
+      avatarUrl: null,
+      getToken: () => Promise.resolve("jwt-token"),
+      signOut: () => Promise.resolve(undefined),
+    };
+
+    const { unmount } = renderWithAuth(signedIn, "/b/01930000-0000-7000-8000-000000000010");
+    expect(
+      screen.getByRole("heading", { name: EDITOR_PLACEHOLDER_CONTENT.heading }),
+    ).toBeInTheDocument();
+    unmount();
+
+    const { unmount: unmountBadId } = renderWithAuth(signedIn, "/b/not-a-uuid");
+    expect(screen.getByRole("heading", { name: NOT_FOUND_CONTENT.title })).toBeInTheDocument();
+    unmountBadId();
+
+    renderWithAuth(signedIn, "/does-not-exist");
+    expect(screen.getByRole("heading", { name: NOT_FOUND_CONTENT.title })).toBeInTheDocument();
   });
 });

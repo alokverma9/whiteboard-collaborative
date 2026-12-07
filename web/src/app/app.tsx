@@ -4,6 +4,7 @@ import { ErrorBoundary } from "../components/error-boundary";
 import { ToastProvider } from "../components/ui/toast";
 import { TooltipProvider } from "../components/ui/tooltip";
 import { BoardsDashboard } from "../features/boards/boards-dashboard";
+import { BoardPlaceholderPage } from "../features/editor/board-placeholder-page";
 import { LandingPage } from "../features/marketing/landing-page";
 import { PricingPage } from "../features/marketing/pricing-page";
 import { PrivacyPage } from "../features/marketing/privacy-page";
@@ -14,6 +15,7 @@ import { AuthProvider } from "../lib/auth/clerk-auth-provider";
 import { ThemeProvider } from "../lib/theme/theme-provider";
 import { AppShell } from "./app-shell";
 import { SignInPage, SignUpPage } from "./auth-pages";
+import { NotFoundPage } from "./not-found-page";
 import { ProtectedRoute } from "./protected-route";
 
 export function AppRoutes() {
@@ -27,7 +29,9 @@ export function AppRoutes() {
         <Route path="/sign-up/*" element={<SignUpPage />} />
         <Route element={<ProtectedRoute />}>
           <Route path="/boards" element={<BoardsDashboard />} />
+          <Route path="/b/:id" element={<BoardPlaceholderPage />} />
         </Route>
+        <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>
   );

@@ -1,0 +1,15 @@
+[package]
+name = "inkroom-realtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Realtime WebSocket protocol codec, room actor, presence, and backpressure for Inkroom."
+
+[lints]
+workspace = true
+
+[dependencies]
+inkroom-core.workspace = true

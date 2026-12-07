@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/inkroom-core",
+    "crates/inkroom-realtime",
+    "crates/inkroom-store",
+    "crates/inkroom-export",
+    "crates/inkroom-server",
+    "crates/inkroom-loadtest",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+publish = false
+repository = "https://github.com/alokverma9/whiteboard-collaborative"
+rust-version = "1.90"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[workspace.dependencies]
+inkroom-core = { path = "crates/inkroom-core" }
+inkroom-realtime = { path = "crates/inkroom-realtime" }
+inkroom-store = { path = "crates/inkroom-store" }
+inkroom-export = { path = "crates/inkroom-export" }

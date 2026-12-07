@@ -240,9 +240,19 @@ describe("BoardsDashboard", () => {
 
   it("deletes a board with Undo toast, restoring on Undo and committing after grace window", async () => {
     const user = userEvent.setup();
-    const deleteBoard = vi.fn<ApiClient["deleteBoard"]>().mockResolvedValue(undefined);
+    let isDeleted = false;
+    const deleteBoard = vi.fn<ApiClient["deleteBoard"]>().mockImplementation(() => {
+      isDeleted = true;
+      return Promise.resolve(undefined);
+    });
+    const listBoards = vi.fn<ApiClient["listBoards"]>().mockImplementation(() =>
+      Promise.resolve({
+        items: isDeleted ? [SAMPLE_BOARD_SHARED] : [SAMPLE_BOARD_OWNED, SAMPLE_BOARD_SHARED],
+        nextCursor: null,
+      }),
+    );
 
-    renderDashboard({ deleteBoard }, 60);
+    renderDashboard({ deleteBoard, listBoards }, 300);
     await screen.findByRole("link", { name: "Architecture sketch" });
 
     // First delete -> click Undo before grace expires
@@ -269,8 +279,11 @@ describe("BoardsDashboard", () => {
     );
     await user.click(screen.getByRole("button", { name: DASHBOARD_CONTENT.deleteDialog.submit }));
 
-    await waitFor(() => {
-      expect(deleteBoard).toHaveBeenCalledWith(SAMPLE_BOARD_OWNED.id);
-    });
+    await waitFor(
+      () => {
+        expect(deleteBoard).toHaveBeenCalledWith(SAMPLE_BOARD_OWNED.id);
+      },
+      { timeout: 2000 },
+    );
   });
 });

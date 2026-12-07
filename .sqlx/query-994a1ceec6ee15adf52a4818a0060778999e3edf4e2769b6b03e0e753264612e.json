@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT\n                b.id, b.owner_id, b.workspace_id, b.title, b.visibility,\n                b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,\n                b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,\n                m.role\n            FROM boards b\n            INNER JOIN board_members m ON m.board_id = b.id\n            WHERE m.user_id = $1 AND b.deleted_at IS NULL\n            ORDER BY b.updated_at DESC, b.id DESC\n            LIMIT $2\n            ",
+  "query": "\n            SELECT\n                b.id, b.owner_id, b.workspace_id, b.title, b.visibility,\n                b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,\n                b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,\n                m.role\n            FROM boards b\n            INNER JOIN board_members m ON m.board_id = b.id\n            WHERE m.user_id = $1\n              AND b.deleted_at IS NULL\n              AND (\n                  $2 = 'all'\n                  OR ($2 = 'owned' AND m.role = 'owner')\n                  OR ($2 = 'shared' AND m.role <> 'owner')\n              )\n              AND (\n                  $3::timestamptz IS NULL\n                  OR b.updated_at < $3\n                  OR (b.updated_at = $3 AND b.id < $4)\n              )\n            ORDER BY b.updated_at DESC, b.id DESC\n            LIMIT $5\n            ",
   "describe": {
     "columns": [
       {
@@ -172,6 +172,9 @@
     "parameters": {
       "Left": [
         "Uuid",
+        "Text",
+        "Timestamptz",
+        "Uuid",
         "Int8"
       ]
     },
@@ -193,5 +196,5 @@
       false
     ]
   },
-  "hash": "74ac561ed0b4ad58e602012721b353a48096cd190fd08e4ce898a2856e97656d"
+  "hash": "994a1ceec6ee15adf52a4818a0060778999e3edf4e2769b6b03e0e753264612e"
 }

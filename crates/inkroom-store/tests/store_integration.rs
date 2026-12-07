@@ -5,14 +5,16 @@
 use std::time::Duration;
 
 use inkroom_core::{
-    board::{BoardVisibility, Role},
+    board::{BoardVisibility, CollaboratorRole, Role},
     ids::{BoardId, UserId},
     plans::PlanTier,
 };
 use inkroom_store::{
-    BoardRepo, CreateBoard, MemberRepo, PgPool, PoolConfig, StoreError, UpsertUser, UserRepo,
-    check_health, connect_pool,
+    BoardCursor, BoardRepo, BoardScope, CreateBoard, CreateShareLink, MemberRepo, PgPool,
+    PoolConfig, RedeemShareLinkOutcome, RemoveMemberOutcome, ShareLinkRepo, StoreError, UpsertUser,
+    UserRepo, check_health, connect_pool,
 };
+use time::{Duration as TimeDuration, OffsetDateTime};
 
 async fn seed_user(pool: &PgPool, clerk_id: &str, name: &str) -> inkroom_store::User {
     UserRepo::upsert_by_clerk_id(
@@ -400,7 +402,13 @@ async fn rls_is_enabled_with_deny_all_on_every_application_table(pool: PgPool) {
     let table_names: Vec<&str> = tables.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
         table_names,
-        vec!["board_members", "board_updates", "boards", "users"]
+        vec![
+            "board_members",
+            "board_updates",
+            "boards",
+            "share_links",
+            "users"
+        ]
     );
 
     for (table, rls_enabled) in &tables {
@@ -431,4 +439,194 @@ async fn rls_is_enabled_with_deny_all_on_every_application_table(pool: PgPool) {
             "PUBLIC role must not have SELECT privilege on {table}"
         );
     }
+}
+
+#[sqlx::test(migrator = "inkroom_store::MIGRATOR")]
+async fn board_pagination_scope_and_share_link_repo_behave_correctly(pool: PgPool) {
+    let alice = seed_user(&pool, "clerk_alice_p04", "Alice").await;
+    let bob = seed_user(&pool, "clerk_bob_p04", "Bob").await;
+    let carol = seed_user(&pool, "clerk_carol_p04", "Carol").await;
+    let dave = seed_user(&pool, "clerk_dave_p04", "Dave").await;
+
+    // Free plan allows 3 owned boards.
+    let b1 = BoardRepo::create_enforcing_limit(
+        &pool,
+        CreateBoard {
+            owner_id: alice.id,
+            workspace_id: None,
+            title: "  Board \u{0065}\u{0301} 1  ".to_owned(),
+            visibility: BoardVisibility::Private,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(b1.title, "Board \u{00e9} 1");
+
+    let b2 = BoardRepo::create_enforcing_limit(
+        &pool,
+        CreateBoard {
+            owner_id: alice.id,
+            workspace_id: None,
+            title: "Board 2".to_owned(),
+            visibility: BoardVisibility::Private,
+        },
+    )
+    .await
+    .unwrap();
+
+    let b3 = BoardRepo::create_enforcing_limit(
+        &pool,
+        CreateBoard {
+            owner_id: alice.id,
+            workspace_id: None,
+            title: "Board 3".to_owned(),
+            visibility: BoardVisibility::Private,
+        },
+    )
+    .await
+    .unwrap();
+
+    let over_limit = BoardRepo::create_enforcing_limit(
+        &pool,
+        CreateBoard {
+            owner_id: alice.id,
+            workspace_id: None,
+            title: "Board 4".to_owned(),
+            visibility: BoardVisibility::Private,
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(over_limit, StoreError::PlanLimitReached));
+
+    // Bob creates a board and adds Alice as viewer -> appears in Alice's `shared` scope.
+    let bob_board = BoardRepo::create_enforcing_limit(
+        &pool,
+        CreateBoard {
+            owner_id: bob.id,
+            workspace_id: None,
+            title: "Bob Board".to_owned(),
+            visibility: BoardVisibility::Private,
+        },
+    )
+    .await
+    .unwrap();
+    MemberRepo::upsert_within_limit(
+        &pool,
+        bob_board.id,
+        alice.id,
+        CollaboratorRole::Viewer,
+        Some(bob.id),
+        &PlanTier::Free.limits(),
+    )
+    .await
+    .unwrap();
+
+    // Paginate Alice's owned boards 2 at a time.
+    let page1 = BoardRepo::list_for_user_paginated(&pool, alice.id, BoardScope::Owned, 2, None)
+        .await
+        .unwrap();
+    assert_eq!(page1.items.len(), 2);
+    assert!(page1.next_cursor.is_some());
+    let cursor = BoardCursor::decode(page1.next_cursor.as_deref().unwrap()).unwrap();
+    let page2 =
+        BoardRepo::list_for_user_paginated(&pool, alice.id, BoardScope::Owned, 2, Some(cursor))
+            .await
+            .unwrap();
+    assert_eq!(page2.items.len(), 1);
+    assert!(page2.next_cursor.is_none());
+
+    let mut owned_ids: Vec<BoardId> = page1
+        .items
+        .iter()
+        .chain(page2.items.iter())
+        .map(|b| b.board.id)
+        .collect();
+    owned_ids.sort();
+    let mut expected_ids = vec![b1.id, b2.id, b3.id];
+    expected_ids.sort();
+    assert_eq!(owned_ids, expected_ids);
+
+    // Shared scope for Alice returns only Bob's board.
+    let shared = BoardRepo::list_for_user_paginated(&pool, alice.id, BoardScope::Shared, 10, None)
+        .await
+        .unwrap();
+    assert_eq!(shared.items.len(), 1);
+    assert_eq!(shared.items[0].board.id, bob_board.id);
+
+    // Share link on b1 with max_uses = 2.
+    let hash_active = [0x11_u8; 32];
+    let link = ShareLinkRepo::create(
+        &pool,
+        CreateShareLink {
+            board_id: b1.id,
+            token_hash: hash_active,
+            role: CollaboratorRole::Editor,
+            expires_at: Some(OffsetDateTime::now_utc() + TimeDuration::hours(1)),
+            max_uses: Some(2),
+            created_by: alice.id,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(link.uses, 0);
+
+    // Bob and Carol redeem (brings b1 to 3 members: Alice owner + Bob + Carol).
+    let r1 = ShareLinkRepo::redeem(&pool, hash_active, bob.id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        r1,
+        RedeemShareLinkOutcome::Joined(ref b) if b.board.id == b1.id && b.role == Role::Editor
+    ));
+    let r2 = ShareLinkRepo::redeem(&pool, hash_active, carol.id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        r2,
+        RedeemShareLinkOutcome::Joined(ref b) if b.board.id == b1.id && b.role == Role::Editor
+    ));
+
+    // Link now exhausted -> uniform InvalidOrUnavailable even for a new user.
+    let r3 = ShareLinkRepo::redeem(&pool, hash_active, dave.id)
+        .await
+        .unwrap();
+    assert_eq!(r3, RedeemShareLinkOutcome::InvalidOrUnavailable);
+
+    // A fresh link on b1 still hits collaborator limit (3 on Free) for Dave.
+    let hash_2 = [0x22_u8; 32];
+    let link2 = ShareLinkRepo::create(
+        &pool,
+        CreateShareLink {
+            board_id: b1.id,
+            token_hash: hash_2,
+            role: CollaboratorRole::Viewer,
+            expires_at: None,
+            max_uses: None,
+            created_by: alice.id,
+        },
+    )
+    .await
+    .unwrap();
+    let r4 = ShareLinkRepo::redeem(&pool, hash_2, dave.id).await.unwrap();
+    assert_eq!(r4, RedeemShareLinkOutcome::CollaboratorLimitReached);
+
+    // Revoking link2 yields InvalidOrUnavailable.
+    assert!(ShareLinkRepo::revoke(&pool, b1.id, link2.id).await.unwrap());
+    let r5 = ShareLinkRepo::redeem(&pool, hash_2, dave.id).await.unwrap();
+    assert_eq!(r5, RedeemShareLinkOutcome::InvalidOrUnavailable);
+
+    // Cannot remove owner; can remove Bob.
+    assert_eq!(
+        MemberRepo::remove_checked(&pool, b1.id, alice.id)
+            .await
+            .unwrap(),
+        RemoveMemberOutcome::CannotRemoveOwner
+    );
+    assert_eq!(
+        MemberRepo::remove_checked(&pool, b1.id, bob.id)
+            .await
+            .unwrap(),
+        RemoveMemberOutcome::Removed
+    );
 }

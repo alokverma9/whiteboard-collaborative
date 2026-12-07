@@ -1,6 +1,6 @@
 //! Error types for the persistence layer.
 
-use inkroom_core::board::ParseEnumError;
+use inkroom_core::board::{ParseEnumError, TitleError};
 use thiserror::Error;
 
 /// Errors returned by `inkroom-store` connection pools, migrations, and repositories.
@@ -18,6 +18,10 @@ pub enum StoreError {
     #[error("domain decode error: {0}")]
     Domain(#[from] ParseEnumError),
 
+    /// Board title validation failed.
+    #[error("invalid title: {0}")]
+    Title(#[from] TitleError),
+
     /// Invalid pool configuration or query input parameter.
     #[error("invalid store input for {field}: {reason}")]
     InvalidInput {
@@ -30,6 +34,14 @@ pub enum StoreError {
     /// Expected entity was not found or was soft-deleted.
     #[error("record not found")]
     NotFound,
+
+    /// Plan quota limit prevented the operation.
+    #[error("plan limit reached")]
+    PlanLimitReached,
+
+    /// State conflict (for example, attempting to remove or demote a board owner).
+    #[error("conflict: {0}")]
+    Conflict(&'static str),
 
     /// Health check or database probe timed out.
     #[error("database operation timed out")]

@@ -1,8 +1,10 @@
 //! Board repository (`boards` table).
 
 use inkroom_core::{
-    board::{BoardVisibility, Role},
+    base64url,
+    board::{BoardVisibility, Role, normalize_board_title},
     ids::{BoardId, UserId, WorkspaceId},
+    plans::{PlanTier, effective_plan},
 };
 use sqlx::{PgExecutor, PgPool};
 use time::OffsetDateTime;
@@ -10,8 +12,8 @@ use uuid::Uuid;
 
 use crate::error::StoreError;
 
-const MAX_TITLE_CHARS: usize = 120;
 const MAX_LIST_LIMIT: i64 = 100;
+const MAX_CURSOR_BYTES: usize = 128;
 
 /// Domain board record mapped from `boards`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +55,105 @@ pub struct BoardWithRole {
     pub board: Board,
     /// Caller's role on the board.
     pub role: Role,
+}
+
+/// Authorized board context returned by [`BoardRepo::find_authorized_context`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedBoardContext {
+    /// Board metadata.
+    pub board: Board,
+    /// Caller's role on the board.
+    pub role: Role,
+    /// Effective plan resolved from workspace (if any) or board owner.
+    pub effective_plan: PlanTier,
+}
+
+/// Board list scope filter for `GET /api/v1/boards`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoardScope {
+    /// Boards owned by the caller.
+    Owned,
+    /// Boards shared with the caller (member role is not owner).
+    Shared,
+    /// All active boards where the caller is a member.
+    #[default]
+    All,
+}
+
+impl BoardScope {
+    /// Canonical lowercase query representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owned => "owned",
+            Self::Shared => "shared",
+            Self::All => "all",
+        }
+    }
+}
+
+/// Decoded keyset cursor for [`BoardRepo::list_for_user_paginated`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardCursor {
+    /// Last seen `updated_at`.
+    pub updated_at: OffsetDateTime,
+    /// Last seen `boards.id`.
+    pub id: BoardId,
+}
+
+impl BoardCursor {
+    /// Encode cursor as an opaque URL-safe string.
+    pub fn encode(self) -> String {
+        let raw = format!("{}:{}", self.updated_at.unix_timestamp_nanos(), self.id);
+        base64url::encode(raw.as_bytes())
+    }
+
+    /// Decode and validate an opaque cursor string.
+    pub fn decode(raw: &str) -> Result<Self, StoreError> {
+        if raw.is_empty() || raw.len() > MAX_CURSOR_BYTES {
+            return Err(StoreError::InvalidInput {
+                field: "cursor",
+                reason: "invalid pagination cursor".to_owned(),
+            });
+        }
+        let bytes = base64url::decode(raw).map_err(|_| StoreError::InvalidInput {
+            field: "cursor",
+            reason: "invalid pagination cursor".to_owned(),
+        })?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| StoreError::InvalidInput {
+            field: "cursor",
+            reason: "invalid pagination cursor".to_owned(),
+        })?;
+        let Some((nanos_str, uuid_str)) = text.split_once(':') else {
+            return Err(StoreError::InvalidInput {
+                field: "cursor",
+                reason: "invalid pagination cursor".to_owned(),
+            });
+        };
+        let nanos: i128 = nanos_str.parse().map_err(|_| StoreError::InvalidInput {
+            field: "cursor",
+            reason: "invalid pagination cursor".to_owned(),
+        })?;
+        let updated_at = OffsetDateTime::from_unix_timestamp_nanos(nanos).map_err(|_| {
+            StoreError::InvalidInput {
+                field: "cursor",
+                reason: "invalid pagination cursor".to_owned(),
+            }
+        })?;
+        let id: BoardId = uuid_str.parse().map_err(|_| StoreError::InvalidInput {
+            field: "cursor",
+            reason: "invalid pagination cursor".to_owned(),
+        })?;
+        Ok(Self { updated_at, id })
+    }
+}
+
+/// Cursor-paginated slice of boards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoardPage {
+    /// Boards in this page.
+    pub items: Vec<BoardWithRole>,
+    /// Opaque cursor to request the next page, if more items remain.
+    pub next_cursor: Option<String>,
 }
 
 /// Input parameters for creating a new board.
@@ -103,6 +204,25 @@ struct RawBoardWithRoleRow {
     role: String,
 }
 
+struct RawAuthorizedBoardRow {
+    id: Uuid,
+    owner_id: Uuid,
+    workspace_id: Option<Uuid>,
+    title: String,
+    visibility: String,
+    snapshot_key: Option<String>,
+    snapshot_update_id: i64,
+    object_count: i32,
+    size_bytes: i64,
+    schema_version: i16,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    last_active_at: OffsetDateTime,
+    deleted_at: Option<OffsetDateTime>,
+    role: String,
+    owner_plan: String,
+}
+
 impl TryFrom<RawBoardRow> for Board {
     type Error = StoreError;
 
@@ -151,15 +271,34 @@ impl TryFrom<RawBoardWithRoleRow> for BoardWithRole {
     }
 }
 
-fn validate_title(title: &str) -> Result<(), StoreError> {
-    let char_len = title.chars().count();
-    if char_len == 0 || char_len > MAX_TITLE_CHARS {
-        return Err(StoreError::InvalidInput {
-            field: "title",
-            reason: format!("must be between 1 and {MAX_TITLE_CHARS} characters"),
-        });
+impl TryFrom<RawAuthorizedBoardRow> for AuthorizedBoardContext {
+    type Error = StoreError;
+
+    fn try_from(row: RawAuthorizedBoardRow) -> Result<Self, Self::Error> {
+        let role = row.role.parse()?;
+        let owner_plan = row.owner_plan.parse()?;
+        let board = Board::try_from(RawBoardRow {
+            id: row.id,
+            owner_id: row.owner_id,
+            workspace_id: row.workspace_id,
+            title: row.title,
+            visibility: row.visibility,
+            snapshot_key: row.snapshot_key,
+            snapshot_update_id: row.snapshot_update_id,
+            object_count: row.object_count,
+            size_bytes: row.size_bytes,
+            schema_version: row.schema_version,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            last_active_at: row.last_active_at,
+            deleted_at: row.deleted_at,
+        })?;
+        Ok(Self {
+            board,
+            role,
+            effective_plan: effective_plan(owner_plan, None),
+        })
     }
-    Ok(())
 }
 
 /// Explicit queries for the `boards` table.
@@ -168,7 +307,7 @@ pub struct BoardRepo;
 impl BoardRepo {
     /// Create a new board with a `UUIDv7` ID and atomically insert its owner into `board_members`.
     pub async fn create(pool: &PgPool, input: CreateBoard) -> Result<Board, StoreError> {
-        validate_title(&input.title)?;
+        let normalized_title = normalize_board_title(&input.title)?;
         let board_id = BoardId::new_v7();
         let workspace_uuid = input.workspace_id.map(WorkspaceId::as_uuid);
 
@@ -187,7 +326,84 @@ impl BoardRepo {
             board_id.as_uuid(),
             input.owner_id.as_uuid(),
             workspace_uuid,
-            input.title,
+            normalized_title,
+            input.visibility.as_str(),
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+
+        sqlx::query!(
+            r#"
+            INSERT INTO board_members (board_id, user_id, role)
+            VALUES ($1, $2, $3)
+            "#,
+            board_id.as_uuid(),
+            input.owner_id.as_uuid(),
+            Role::Owner.as_str(),
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        raw_board.try_into()
+    }
+
+    /// Atomically enforce the owner's board-count plan limit and create a new board.
+    pub async fn create_enforcing_limit(
+        pool: &PgPool,
+        input: CreateBoard,
+    ) -> Result<Board, StoreError> {
+        let normalized_title = normalize_board_title(&input.title)?;
+        let board_id = BoardId::new_v7();
+        let workspace_uuid = input.workspace_id.map(WorkspaceId::as_uuid);
+
+        let mut tx = pool.begin().await?;
+
+        let owner_plan_str = sqlx::query_scalar!(
+            r#"
+            SELECT plan
+            FROM users
+            WHERE id = $1 AND deleted_at IS NULL
+            FOR UPDATE
+            "#,
+            input.owner_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::NotFound)?;
+
+        let owner_plan: PlanTier = owner_plan_str.parse()?;
+        let limits = effective_plan(owner_plan, None).limits();
+
+        let owned_count = sqlx::query_scalar!(
+            r#"
+            SELECT COUNT(*) AS "count!"
+            FROM boards
+            WHERE owner_id = $1 AND deleted_at IS NULL
+            "#,
+            input.owner_id.as_uuid(),
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if !limits.allows_board_creation(owned_count.cast_unsigned()) {
+            return Err(StoreError::PlanLimitReached);
+        }
+
+        let raw_board = sqlx::query_as!(
+            RawBoardRow,
+            r#"
+            INSERT INTO boards (id, owner_id, workspace_id, title, visibility)
+            VALUES ($1, $2, $3, $4, $5)
+            RETURNING
+                id, owner_id, workspace_id, title, visibility,
+                snapshot_key, snapshot_update_id, object_count, size_bytes,
+                schema_version, created_at, updated_at, last_active_at, deleted_at
+            "#,
+            board_id.as_uuid(),
+            input.owner_id.as_uuid(),
+            workspace_uuid,
+            normalized_title,
             input.visibility.as_str(),
         )
         .fetch_one(&mut *tx)
@@ -265,6 +481,41 @@ impl BoardRepo {
         row.map(BoardWithRole::try_from).transpose()
     }
 
+    /// Fetch an active board, caller role, and effective plan for server-side `authorize()`.
+    pub async fn find_authorized_context<'e, E>(
+        executor: E,
+        board_id: BoardId,
+        user_id: UserId,
+    ) -> Result<Option<AuthorizedBoardContext>, StoreError>
+    where
+        E: PgExecutor<'e>,
+    {
+        let row = sqlx::query_as!(
+            RawAuthorizedBoardRow,
+            r#"
+            SELECT
+                b.id, b.owner_id, b.workspace_id, b.title, b.visibility,
+                b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,
+                b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,
+                m.role,
+                owner.plan AS owner_plan
+            FROM boards b
+            INNER JOIN users owner ON owner.id = b.owner_id
+            INNER JOIN board_members m ON m.board_id = b.id
+            WHERE b.id = $1
+              AND m.user_id = $2
+              AND b.deleted_at IS NULL
+              AND owner.deleted_at IS NULL
+            "#,
+            board_id.as_uuid(),
+            user_id.as_uuid(),
+        )
+        .fetch_optional(executor)
+        .await?;
+
+        row.map(AuthorizedBoardContext::try_from).transpose()
+    }
+
     /// List active boards where `user_id` is a member, ordered by most recently updated.
     pub async fn list_for_user<'e, E>(
         executor: E,
@@ -274,12 +525,32 @@ impl BoardRepo {
     where
         E: PgExecutor<'e>,
     {
+        let page =
+            Self::list_for_user_paginated(executor, user_id, BoardScope::All, limit, None).await?;
+        Ok(page.items)
+    }
+
+    /// List active boards for `user_id` with scope filtering and keyset cursor pagination.
+    pub async fn list_for_user_paginated<'e, E>(
+        executor: E,
+        user_id: UserId,
+        scope: BoardScope,
+        limit: i64,
+        cursor: Option<BoardCursor>,
+    ) -> Result<BoardPage, StoreError>
+    where
+        E: PgExecutor<'e>,
+    {
         if !(1..=MAX_LIST_LIMIT).contains(&limit) {
             return Err(StoreError::InvalidInput {
                 field: "limit",
                 reason: format!("must be between 1 and {MAX_LIST_LIMIT}"),
             });
         }
+
+        let cursor_updated_at = cursor.map(|c| c.updated_at);
+        let cursor_id = cursor.map(|c| c.id.as_uuid());
+        let fetch_limit = limit + 1;
 
         let rows = sqlx::query_as!(
             RawBoardWithRoleRow,
@@ -291,17 +562,54 @@ impl BoardRepo {
                 m.role
             FROM boards b
             INNER JOIN board_members m ON m.board_id = b.id
-            WHERE m.user_id = $1 AND b.deleted_at IS NULL
+            WHERE m.user_id = $1
+              AND b.deleted_at IS NULL
+              AND (
+                  $2 = 'all'
+                  OR ($2 = 'owned' AND m.role = 'owner')
+                  OR ($2 = 'shared' AND m.role <> 'owner')
+              )
+              AND (
+                  $3::timestamptz IS NULL
+                  OR b.updated_at < $3
+                  OR (b.updated_at = $3 AND b.id < $4)
+              )
             ORDER BY b.updated_at DESC, b.id DESC
-            LIMIT $2
+            LIMIT $5
             "#,
             user_id.as_uuid(),
-            limit,
+            scope.as_str(),
+            cursor_updated_at,
+            cursor_id,
+            fetch_limit,
         )
         .fetch_all(executor)
         .await?;
 
-        rows.into_iter().map(BoardWithRole::try_from).collect()
+        let mut items: Vec<BoardWithRole> = rows
+            .into_iter()
+            .map(BoardWithRole::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let limit_usize = usize::try_from(limit).unwrap_or(0);
+        let has_more = items.len() > limit_usize;
+        if has_more {
+            items.truncate(limit_usize);
+        }
+
+        let next_cursor = if has_more {
+            items.last().map(|last| {
+                BoardCursor {
+                    updated_at: last.board.updated_at,
+                    id: last.board.id,
+                }
+                .encode()
+            })
+        } else {
+            None
+        };
+
+        Ok(BoardPage { items, next_cursor })
     }
 
     /// Update board title and/or visibility for an active board.
@@ -314,9 +622,7 @@ impl BoardRepo {
     where
         E: PgExecutor<'e>,
     {
-        if let Some(new_title) = title {
-            validate_title(new_title)?;
-        }
+        let normalized_title = title.map(normalize_board_title).transpose()?;
 
         let row = sqlx::query_as!(
             RawBoardRow,
@@ -332,7 +638,7 @@ impl BoardRepo {
                 schema_version, created_at, updated_at, last_active_at, deleted_at
             "#,
             board_id.as_uuid(),
-            title,
+            normalized_title.as_deref(),
             visibility.map(BoardVisibility::as_str),
         )
         .fetch_optional(executor)

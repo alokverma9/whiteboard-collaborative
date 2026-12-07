@@ -90,6 +90,11 @@ define_uuid_id!(
     WorkspaceId
 );
 
+define_uuid_id!(
+    /// Unique identifier for a board share link (`share_links.id`).
+    ShareLinkId
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

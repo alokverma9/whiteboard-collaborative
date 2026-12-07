@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod base64url;
 pub mod board;
 pub mod ids;
 pub mod plans;

@@ -1220,6 +1220,7 @@ version = "0.1.0"
 dependencies = [
  "inkroom-core",
  "sqlx",
+ "subtle",
  "thiserror",
  "time",
  "tokio",

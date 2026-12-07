@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT m.role\n            FROM board_members m\n            INNER JOIN users u ON u.id = m.user_id\n            WHERE m.board_id = $1 AND m.user_id = $2 AND u.deleted_at IS NULL\n            FOR UPDATE OF m\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "board_members",
+            "name": "role"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c257f7721e5fa0d4fd79c34654181f99c770cea684d920957c115fd24d8a7871"
+}

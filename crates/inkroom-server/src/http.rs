@@ -10,8 +10,11 @@ use axum::{
     response::Response,
     routing::get,
 };
-use inkroom_core::plans::{PlanLimits, all_plans};
-use inkroom_store::{PgPool, check_health, connect_pool_lazy};
+use inkroom_core::{
+    ids::UserId,
+    plans::{PlanLimits, PlanTier, all_plans},
+};
+use inkroom_store::{PgPool, UserRepo, check_health, connect_pool_lazy};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use tower::ServiceBuilder;
@@ -28,6 +31,7 @@ use tower_http::{
 };
 
 use crate::{
+    auth::{AuthUser, JwksClient, JwksConfig, JwtValidator},
     config::Config,
     error::{
         AppError, ErrorCode, fallback_404, fallback_405, handle_panic, normalize_problem_responses,
@@ -40,6 +44,7 @@ use crate::{
 pub struct AppState {
     db_pool: Option<PgPool>,
     health_check_timeout: Duration,
+    auth: Option<JwtValidator>,
 }
 
 impl AppState {
@@ -48,7 +53,34 @@ impl AppState {
         Self {
             db_pool: Some(db_pool),
             health_check_timeout,
+            auth: None,
         }
+    }
+
+    /// Create application state backed by a live `PostgreSQL` pool and [`Config`].
+    pub fn with_pool_and_config(db_pool: PgPool, config: &Config) -> Self {
+        Self {
+            db_pool: Some(db_pool),
+            health_check_timeout: config.db_pool.health_check_timeout,
+            auth: build_validator_from_config(config),
+        }
+    }
+
+    /// Attach a custom [`JwtValidator`] (used in integration tests with mock JWKS).
+    #[must_use]
+    pub fn with_auth(mut self, auth: JwtValidator) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
+    /// Return the configured [`PgPool`], if initialized.
+    pub fn db_pool(&self) -> Option<&PgPool> {
+        self.db_pool.as_ref()
+    }
+
+    /// Return the configured [`JwtValidator`], if Clerk auth is configured.
+    pub fn auth(&self) -> Option<&JwtValidator> {
+        self.auth.as_ref()
     }
 
     fn from_config_lazy(config: &Config) -> Self {
@@ -63,6 +95,24 @@ impl AppState {
         Self {
             db_pool,
             health_check_timeout: config.db_pool.health_check_timeout,
+            auth: build_validator_from_config(config),
+        }
+    }
+}
+
+fn build_validator_from_config(config: &Config) -> Option<JwtValidator> {
+    let (Some(issuer), Some(jwks_url)) = (&config.clerk_issuer, &config.clerk_jwks_url) else {
+        return None;
+    };
+    match JwksClient::new(JwksConfig::new(jwks_url)) {
+        Ok(jwks) => Some(JwtValidator::new(
+            jwks,
+            issuer,
+            config.clerk_authorized_parties.clone(),
+        )),
+        Err(err) => {
+            tracing::error!(error = %err, "failed to initialize Clerk JWKS client");
+            None
         }
     }
 }
@@ -83,6 +133,24 @@ pub struct PlansResponse {
     pub plans: Vec<PlanLimits>,
 }
 
+/// Response body for `GET /api/v1/me`.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeResponse {
+    /// Internal Inkroom `UUIDv7` user identifier.
+    pub id: UserId,
+    /// User display name.
+    pub display_name: String,
+    /// Optional avatar URL.
+    pub avatar_url: Option<String>,
+    /// Effective subscription plan tier.
+    pub plan: PlanTier,
+    /// Number of active boards owned by this user.
+    pub board_count: i64,
+    /// Plan limits for the user's effective plan.
+    pub limits: PlanLimits,
+}
+
 /// Build the main HTTP application router with a lazy database pool from `config`.
 pub fn build_router(config: &Config) -> Router {
     build_router_with_pool_and_extra(config, AppState::from_config_lazy(config), None, None)
@@ -90,7 +158,12 @@ pub fn build_router(config: &Config) -> Router {
 
 /// Build the main HTTP application router backed by an established `PostgreSQL` pool.
 pub fn build_router_with_pool(config: &Config, db_pool: PgPool) -> Router {
-    let state = AppState::with_pool(db_pool, config.db_pool.health_check_timeout);
+    let state = AppState::with_pool_and_config(db_pool, config);
+    build_router_with_pool_and_extra(config, state, None, None)
+}
+
+/// Build the main HTTP application router backed by an explicit [`AppState`].
+pub fn build_router_with_state(config: &Config, state: AppState) -> Router {
     build_router_with_pool_and_extra(config, state, None, None)
 }
 
@@ -119,6 +192,7 @@ fn build_router_with_pool_and_extra(
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/api/v1/plans", get(get_plans))
+        .route("/api/v1/me", get(get_me))
         .with_state(state);
 
     if let Some(extra_router) = extra_http {
@@ -271,4 +345,27 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<StatusResponse>, A
 
 async fn get_plans() -> Json<PlansResponse> {
     Json(PlansResponse { plans: all_plans() })
+}
+
+async fn get_me(
+    State(state): State<AppState>,
+    auth_user: AuthUser,
+) -> Result<Json<MeResponse>, AppError> {
+    let pool = state
+        .db_pool()
+        .ok_or_else(|| AppError::new(ErrorCode::Busy, "Database pool is not initialized."))?;
+
+    let board_count = UserRepo::count_owned_active_boards(pool, auth_user.user.id)
+        .await
+        .map_err(|err| AppError::Internal(err.into()))?;
+    let limits = auth_user.user.plan.limits();
+
+    Ok(Json(MeResponse {
+        id: auth_user.user.id,
+        display_name: auth_user.user.display_name,
+        avatar_url: auth_user.user.avatar_url,
+        plan: auth_user.user.plan,
+        board_count,
+        limits,
+    }))
 }

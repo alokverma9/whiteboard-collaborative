@@ -39,3 +39,6 @@ playwright-report/
 test-results/
 flamegraph*.svg
 *.heapprofile
+
+.grok/
+skills-lock.json

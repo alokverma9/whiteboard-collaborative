@@ -1,16 +1,18 @@
 //! HTTP router, operational/static endpoints, and security middleware layers.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, MatchedPath, Request},
+    extract::{DefaultBodyLimit, MatchedPath, Request, State},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::Response,
     routing::get,
 };
 use inkroom_core::plans::{PlanLimits, all_plans};
+use inkroom_store::{PgPool, check_health, connect_pool_lazy};
+use secrecy::ExposeSecret;
 use serde::Serialize;
 use tower::ServiceBuilder;
 use tower_http::{
@@ -27,9 +29,43 @@ use tower_http::{
 
 use crate::{
     config::Config,
-    error::{fallback_404, fallback_405, handle_panic, normalize_problem_responses},
+    error::{
+        AppError, ErrorCode, fallback_404, fallback_405, handle_panic, normalize_problem_responses,
+    },
     telemetry::{SafeMakeRequestId, X_REQUEST_ID, redact_uri, sensitive_header_list},
 };
+
+/// Shared application state attached to HTTP route handlers.
+#[derive(Clone)]
+pub struct AppState {
+    db_pool: Option<PgPool>,
+    health_check_timeout: Duration,
+}
+
+impl AppState {
+    /// Create application state backed by a live `PostgreSQL` pool.
+    pub fn with_pool(db_pool: PgPool, health_check_timeout: Duration) -> Self {
+        Self {
+            db_pool: Some(db_pool),
+            health_check_timeout,
+        }
+    }
+
+    fn from_config_lazy(config: &Config) -> Self {
+        let db_pool = match connect_pool_lazy(config.database_url.expose_secret(), &config.db_pool)
+        {
+            Ok(pool) => Some(pool),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to construct lazy database pool");
+                None
+            }
+        };
+        Self {
+            db_pool,
+            health_check_timeout: config.db_pool.health_check_timeout,
+        }
+    }
+}
 
 /// Response body for `/healthz` and `/readyz`.
 #[derive(Debug, Serialize)]
@@ -47,9 +83,15 @@ pub struct PlansResponse {
     pub plans: Vec<PlanLimits>,
 }
 
-/// Build the main HTTP application router with all security and observability layers.
+/// Build the main HTTP application router with a lazy database pool from `config`.
 pub fn build_router(config: &Config) -> Router {
-    build_router_with_extra(config, None, None)
+    build_router_with_pool_and_extra(config, AppState::from_config_lazy(config), None, None)
+}
+
+/// Build the main HTTP application router backed by an established `PostgreSQL` pool.
+pub fn build_router_with_pool(config: &Config, db_pool: PgPool) -> Router {
+    let state = AppState::with_pool(db_pool, config.db_pool.health_check_timeout);
+    build_router_with_pool_and_extra(config, state, None, None)
 }
 
 /// Build the HTTP router with optional extra HTTP/WS routes (for integration tests).
@@ -59,10 +101,25 @@ pub fn build_router_with_extra(
     extra_http: Option<Router>,
     extra_ws: Option<Router>,
 ) -> Router {
+    build_router_with_pool_and_extra(
+        config,
+        AppState::from_config_lazy(config),
+        extra_http,
+        extra_ws,
+    )
+}
+
+fn build_router_with_pool_and_extra(
+    config: &Config,
+    state: AppState,
+    extra_http: Option<Router>,
+    extra_ws: Option<Router>,
+) -> Router {
     let mut http_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/api/v1/plans", get(get_plans));
+        .route("/api/v1/plans", get(get_plans))
+        .with_state(state);
 
     if let Some(extra_router) = extra_http {
         http_routes = http_routes.merge(extra_router);
@@ -193,9 +250,23 @@ async fn healthz() -> Json<StatusResponse> {
     Json(StatusResponse { status: "ok" })
 }
 
-async fn readyz() -> Json<StatusResponse> {
-    // DB and blob store checks are wired in Phase 02+.
-    Json(StatusResponse { status: "ok" })
+async fn readyz(State(state): State<AppState>) -> Result<Json<StatusResponse>, AppError> {
+    let Some(pool) = state.db_pool.as_ref() else {
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            "Database pool is not initialized.",
+        ));
+    };
+
+    if let Err(err) = check_health(pool, state.health_check_timeout).await {
+        tracing::warn!(error = %err, "database readiness probe failed");
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            "Service dependencies are not ready.",
+        ));
+    }
+
+    Ok(Json(StatusResponse { status: "ok" }))
 }
 
 async fn get_plans() -> Json<PlansResponse> {

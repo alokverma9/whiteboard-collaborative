@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use http::HeaderValue;
+use inkroom_store::PoolConfig;
 use secrecy::SecretString;
 use thiserror::Error;
 
@@ -102,6 +103,8 @@ pub struct Config {
     pub ws_max_message_bytes: usize,
     /// Maximum concurrent WebSocket connections per room.
     pub max_connections_per_room: usize,
+    /// `PostgreSQL` connection pool configuration.
+    pub db_pool: PoolConfig,
 }
 
 impl Config {
@@ -145,6 +148,7 @@ impl Config {
         let blob = parse_blob_config(&mut get_env)?;
         let stripe = parse_stripe_config(&mut get_env)?;
         let realtime = parse_realtime_config(&mut get_env)?;
+        let db_pool = parse_db_pool_config(&mut get_env)?;
 
         Ok(Self {
             database_url,
@@ -171,6 +175,7 @@ impl Config {
             room_idle_secs: realtime.room_idle_secs,
             ws_max_message_bytes: realtime.ws_max_message_bytes,
             max_connections_per_room: realtime.max_connections_per_room,
+            db_pool,
         })
     }
 }
@@ -309,6 +314,85 @@ where
             get_env,
         )?,
     })
+}
+
+fn parse_db_pool_config<F>(get_env: &mut F) -> Result<PoolConfig, ConfigError>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let defaults = PoolConfig::default();
+    let max_connections = u32::try_from(parse_u64_range(
+        "DB_MAX_CONNECTIONS",
+        u64::from(defaults.max_connections),
+        1,
+        200,
+        get_env,
+    )?)
+    .map_err(|_| ConfigError::Invalid {
+        name: "DB_MAX_CONNECTIONS",
+        reason: "value out of u32 range".to_owned(),
+    })?;
+    let min_connections = u32::try_from(parse_u64_range(
+        "DB_MIN_CONNECTIONS",
+        u64::from(defaults.min_connections),
+        0,
+        200,
+        get_env,
+    )?)
+    .map_err(|_| ConfigError::Invalid {
+        name: "DB_MIN_CONNECTIONS",
+        reason: "value out of u32 range".to_owned(),
+    })?;
+    let acquire_timeout = Duration::from_secs(parse_u64_range(
+        "DB_ACQUIRE_TIMEOUT_SECS",
+        defaults.acquire_timeout.as_secs(),
+        1,
+        60,
+        get_env,
+    )?);
+    let idle_timeout = Duration::from_secs(parse_u64_range(
+        "DB_IDLE_TIMEOUT_SECS",
+        defaults.idle_timeout.as_secs(),
+        10,
+        3600,
+        get_env,
+    )?);
+    let max_lifetime = Duration::from_secs(parse_u64_range(
+        "DB_MAX_LIFETIME_SECS",
+        defaults.max_lifetime.as_secs(),
+        30,
+        86_400,
+        get_env,
+    )?);
+    let statement_timeout = Duration::from_secs(parse_u64_range(
+        "DB_STATEMENT_TIMEOUT_SECS",
+        defaults.statement_timeout.as_secs(),
+        1,
+        120,
+        get_env,
+    )?);
+    let health_check_timeout = Duration::from_secs(parse_u64_range(
+        "DB_HEALTH_CHECK_TIMEOUT_SECS",
+        defaults.health_check_timeout.as_secs(),
+        1,
+        30,
+        get_env,
+    )?);
+
+    let pool_cfg = PoolConfig {
+        max_connections,
+        min_connections,
+        acquire_timeout,
+        idle_timeout,
+        max_lifetime,
+        statement_timeout,
+        health_check_timeout,
+    };
+    pool_cfg.validate().map_err(|err| ConfigError::Invalid {
+        name: "DB_MIN_CONNECTIONS",
+        reason: err.to_string(),
+    })?;
+    Ok(pool_cfg)
 }
 
 fn get_non_empty<F>(name: &'static str, get_env: &mut F) -> Option<String>
@@ -652,6 +736,30 @@ mod tests {
             err,
             ConfigError::Invalid {
                 name: "METRICS_BIND",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn db_pool_config_parses_overrides_and_rejects_min_gt_max() {
+        let mut env = valid_env();
+        env.insert("DB_MAX_CONNECTIONS", "32");
+        env.insert("DB_MIN_CONNECTIONS", "4");
+        env.insert("DB_STATEMENT_TIMEOUT_SECS", "12");
+        let cfg = load_from(&env).unwrap();
+        assert_eq!(cfg.db_pool.max_connections, 32);
+        assert_eq!(cfg.db_pool.min_connections, 4);
+        assert_eq!(cfg.db_pool.statement_timeout, Duration::from_secs(12));
+
+        let mut bad_env = valid_env();
+        bad_env.insert("DB_MAX_CONNECTIONS", "4");
+        bad_env.insert("DB_MIN_CONNECTIONS", "8");
+        let err = load_from(&bad_env).unwrap_err();
+        assert!(matches!(
+            err,
+            ConfigError::Invalid {
+                name: "DB_MIN_CONNECTIONS",
                 ..
             }
         ));

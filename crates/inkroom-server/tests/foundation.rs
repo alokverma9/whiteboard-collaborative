@@ -128,9 +128,13 @@ async fn healthz_readyz_and_plans_endpoints_work_with_security_headers() {
         )
         .await
         .unwrap();
-    assert_eq!(ready.status(), StatusCode::OK);
+    // `test_config()` points at invalid DB credentials, so `/readyz` must report 503 busy.
+    assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_security_headers(ready.headers());
-    assert_eq!(json_body(ready).await["status"], "ok");
+    assert!(ready.headers().contains_key("x-request-id"));
+    let ready_body = json_body(ready).await;
+    assert_eq!(ready_body["code"], "busy");
+    assert_eq!(ready_body["status"], 503);
 
     let plans = app
         .oneshot(

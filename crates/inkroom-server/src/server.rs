@@ -10,12 +10,17 @@ use hyper_util::{
     server::{conn::auto::Builder as ServerBuilder, graceful::GracefulShutdown},
     service::TowerToHyperService,
 };
+use inkroom_store::PgPool;
 use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use crate::{config::Config, http::build_router, telemetry::metrics_router};
+use crate::{
+    config::Config,
+    http::{build_router, build_router_with_pool},
+    telemetry::metrics_router,
+};
 
 /// Async shutdown hook invoked before exiting (used in P09 to flush active rooms).
 pub type ShutdownHook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -32,6 +37,30 @@ pub async fn serve_with_listeners(
     on_shutdown: Option<ShutdownHook>,
 ) -> anyhow::Result<()> {
     let app = build_router(config);
+    let metrics_app = metrics_router(metrics_handle);
+    serve_routers_with_listeners(
+        config,
+        http_listener,
+        app,
+        metrics_listener,
+        metrics_app,
+        shutdown_token,
+        on_shutdown,
+    )
+    .await
+}
+
+/// Serve both routers using an already-connected `PostgreSQL` pool.
+pub async fn serve_with_pool_and_listeners(
+    config: &Config,
+    db_pool: PgPool,
+    http_listener: TcpListener,
+    metrics_listener: TcpListener,
+    metrics_handle: PrometheusHandle,
+    shutdown_token: CancellationToken,
+    on_shutdown: Option<ShutdownHook>,
+) -> anyhow::Result<()> {
+    let app = build_router_with_pool(config, db_pool);
     let metrics_app = metrics_router(metrics_handle);
     serve_routers_with_listeners(
         config,

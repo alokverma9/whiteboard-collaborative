@@ -1,0 +1,18 @@
+[package]
+name = "inkroom-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "HTTP/WebSocket server binary for Inkroom."
+
+[lints]
+workspace = true
+
+[dependencies]
+inkroom-core.workspace = true
+inkroom-export.workspace = true
+inkroom-realtime.workspace = true
+inkroom-store.workspace = true

@@ -15,6 +15,18 @@ db-down:
 migrate:
     cargo run -p inkroom-server -- migrate
 
+# Seed local database with synthetic dev fixtures
+seed:
+    bash scripts/seed.sh
+
+# Regenerate sqlx offline query metadata
+sqlx-prepare:
+    cargo sqlx prepare --workspace -- --all-targets
+
+# Verify sqlx offline query metadata is up to date
+sqlx-check:
+    cargo sqlx prepare --check --workspace -- --all-targets
+
 # Run Rust server locally
 server:
     cargo run -p inkroom-server

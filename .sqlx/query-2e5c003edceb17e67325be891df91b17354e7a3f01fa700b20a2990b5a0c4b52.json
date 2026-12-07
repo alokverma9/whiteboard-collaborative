@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            SELECT m.role\n            FROM board_members m\n            INNER JOIN boards b ON b.id = m.board_id\n            WHERE m.board_id = $1 AND m.user_id = $2 AND b.deleted_at IS NULL\n            ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "board_members",
+            "name": "role"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2e5c003edceb17e67325be891df91b17354e7a3f01fa700b20a2990b5a0c4b52"
+}

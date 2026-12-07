@@ -62,3 +62,9 @@ pre-apply; object-count check post-apply disconnects the offender and makes the 
 **D-020 — Allocator undecided** · Open · Start with mimalloc; P18 benchmarks against jemalloc (RSS drift, p99) and records the winner here.
 
 **D-021 — Production deployment is the last phase** · Accepted · Everything must run fully locally first (user requirement).
+
+**D-022 — Forward-only self-contained RLS in migrations 0006+ (`share_links`)** · Accepted · 2026-12-08 ·
+`share_links` was added as `migrations/0006_share_links.sql` with self-contained `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`
+and `REVOKE ALL` statements rather than inserting `0004` out-of-order or editing the already-applied `0005_rls.sql`.
+Why: `sqlx::migrate!` enforces monotonic version order and checksum immutability on applied migrations. Trade-off: migration
+numbers shift by one from the initial `0004..0008` draft (`0007+` in P14/P17).

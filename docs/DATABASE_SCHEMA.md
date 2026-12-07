@@ -102,8 +102,8 @@ Downgrade never deletes data: boards above the new limit become read-only for cr
 | 0001 | users | P02 |
 | 0002 | boards, board_members | P02 |
 | 0003 | board_updates | P02 (used from P09) |
-| 0004 | share_links | P04 |
-| 0005 | RLS + role revokes | P02 (extended each phase) |
-| 0006 | board_versions | P14 |
-| 0007 | workspaces, workspace_members, audit_log | P17 |
-| 0008 | billing_accounts, webhook_events | P17 |
+| 0005 | RLS + role revokes (initial tables) | P02 |
+| 0006 | share_links + self-contained RLS/revokes | P04 (see `D-022`) |
+| 0007 | board_versions | P14 |
+| 0008 | workspaces, workspace_members, audit_log | P17 |
+| 0009 | billing_accounts, webhook_events | P17 |

@@ -41,12 +41,12 @@ Never include stack traces, SQL, or internal IDs of other users. Unknown JSON fi
 | Method | Path | Request | Notes |
 |---|---|---|---|
 | GET | `/boards/{id}/members` | — | `[ { userId, displayName, avatarUrl, role } ]` |
-| PUT | `/boards/{id}/members/{userId}` | `{ role: "editor"\|"viewer" }` | owner/admin; `402` if collaborator limit hit |
-| DELETE | `/boards/{id}/members/{userId}` | — | owner/admin or self-leave; live connection closed `4403` |
-| POST | `/boards/{id}/share-links` | `{ role, expiresInSeconds?, maxUses? }` | `201 { id, token, url }` — **token shown once** |
+| PUT | `/boards/{id}/members/{userId}` | `{ role: "editor"\|"viewer" }` | `200 { userId, displayName, avatarUrl, role }`; owner/admin; `402` if collaborator limit hit |
+| DELETE | `/boards/{id}/members/{userId}` | — | `204`; owner/admin or self-leave; live connection closed `4403` |
+| POST | `/boards/{id}/share-links` | `{ role, expiresInSeconds?, maxUses? }` | `201 { id, token, url }` (`{origin}/s/{token}`) — **token shown once** |
 | GET | `/boards/{id}/share-links` | — | no tokens, metadata only |
-| DELETE | `/boards/{id}/share-links/{linkId}` | — | revoke |
-| POST | `/share-links/redeem` | `{ token }` | adds caller as member at link role; `404` for invalid/expired/revoked (same response, no oracle) |
+| DELETE | `/boards/{id}/share-links/{linkId}` | — | `204`, revoke |
+| POST | `/share-links/redeem` | `{ token }` | `200 Board` (with `myRole`); `402` if collaborator limit hit; `404` for invalid/expired/revoked/exhausted (same response, no oracle); `429` per-user rate limit |
 
 ## Realtime
 | Method | Path | Notes |

@@ -78,5 +78,6 @@ for ticket auth and extra message types), `localStorage` for tokens, any CDN-loa
 | node / pnpm | `v24.22.1` (`.nvmrc`) / `12.21.0` (`packageManager`) | 2026-12-08 |
 | axum / yrs / sqlx | `axum 0.8.9` (`tower 0.5.3`, `tower-http 0.7.1`, `tokio 1.54.1`) / _yrs pending in P06_ / `sqlx 0.9.1` | 2026-12-08 |
 | auth / cache (P03) | `jsonwebtoken 9.3.1`, `moka 0.12.16`, `reqwest 0.12.28` (`rustls`), `wiremock 0.6.5` (dev) | 2026-12-08 |
+| boards / share links (P04) | `governor 0.10.4`, `sha2 0.11.3`, `rand 0.10.4`, `subtle 2.6.1`, `unicode-normalization 0.1.26`, `proptest 1.12.0` (dev) | 2026-12-08 |
 | react / vite / yjs | `react 19.3.1` / `vite 8.4.1` / _yjs pending in P07_ (`typescript 5.9.3`, `tailwindcss 4.3.5`, `vitest 5.1.2`) | 2026-12-08 |
 | postgres image | `postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73` | 2026-12-08 |

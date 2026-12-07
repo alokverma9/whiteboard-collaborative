@@ -12,3 +12,4 @@ description = "Pure domain types, permissions, plan limits, and CRDT schema help
 workspace = true
 
 [dependencies]
+serde.workspace = true

@@ -13,6 +13,6 @@ mod tests {
 
     #[test]
     fn links_inkroom_core() {
-        assert!(!core_version().is_empty());
+        assert_ne!(core_version(), "");
     }
 }

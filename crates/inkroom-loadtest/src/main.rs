@@ -10,6 +10,6 @@ fn main() {
 mod tests {
     #[test]
     fn loadtest_links_core() {
-        assert!(!inkroom_core::crate_version().is_empty());
+        assert_ne!(inkroom_core::crate_version(), "");
     }
 }

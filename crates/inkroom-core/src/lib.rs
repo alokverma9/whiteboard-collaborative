@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod plans;
+
 /// Returns the crate version string for smoke checks.
 pub fn crate_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
@@ -15,6 +17,6 @@ mod tests {
 
     #[test]
     fn crate_version_is_non_empty() {
-        assert!(!crate_version().is_empty());
+        assert_ne!(crate_version(), "");
     }
 }

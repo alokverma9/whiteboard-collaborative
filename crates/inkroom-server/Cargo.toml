@@ -22,8 +22,11 @@ inkroom-core.workspace = true
 inkroom-export.workspace = true
 inkroom-realtime.workspace = true
 inkroom-store.workspace = true
+jsonwebtoken.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+moka.workspace = true
+reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -40,3 +43,4 @@ uuid.workspace = true
 http-body-util.workspace = true
 sqlx.workspace = true
 tower = { workspace = true, features = ["util"] }
+wiremock.workspace = true

@@ -74,8 +74,8 @@ for ticket auth and extra message types), `localStorage` for tokens, any CDN-loa
 
 | Tool | Version | Date |
 |---|---|---|
-| rustc | _TBD_ | |
-| node / pnpm | _TBD_ | |
-| axum / yrs / sqlx | _TBD_ | |
-| react / vite / yjs | _TBD_ | |
-| postgres image | `postgres:17-alpine` (digest pinned at P00) | |
+| rustc | `1.99.1` (`58cf8f9c3 2026-10-13`, pinned in `rust-toolchain.toml`) | 2026-12-08 |
+| node / pnpm | `v24.22.1` (`.nvmrc`) / `12.21.0` (`packageManager`) | 2026-12-08 |
+| axum / yrs / sqlx | _pending crate additions in P01 / P06 / P02_ | 2026-12-08 |
+| react / vite / yjs | `react 19.3.1` / `vite 8.4.1` / _yjs pending in P07_ (`typescript 5.9.3`, `tailwindcss 4.3.5`, `vitest 5.1.2`) | 2026-12-08 |
+| postgres image | `postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73` | 2026-12-08 |

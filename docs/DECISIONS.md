@@ -1,0 +1,64 @@
+# DECISIONS
+
+Lightweight ADR log. Format: **ID — Title** · Status · Date · Decision · Why · Trade-off.
+New decisions append at the bottom. Superseded ones stay, marked `Superseded by D-0NN`.
+
+**D-001 — Working name "Inkroom"** · Accepted · 2026-12-08 · Crates/packages use the `inkroom-` prefix. Why: needs a stable
+prefix; rename is a mechanical find-and-replace. Trade-off: name may collide with an existing product; check before a public launch.
+
+**D-002 — Rust backend, TypeScript canvas client** · Accepted · 2026-12-08 · Server in Rust; renderer in TS/Canvas2D.
+Why: drawing smoothness is bounded by GPU/canvas calls, not language; WASM adds boundary cost. Rust owns what it is best at:
+concurrency, memory control, protocol, export. Trade-off: two languages; mitigated by shared fixtures.
+
+**D-003 — Room-per-actor model** · Accepted · One tokio task owns each active board's state. Why: no locks on the hot path, isolation
+between rooms, memory tied to active rooms. Trade-off: a room lives on one node (sharding later by `hash(board_id)`).
+
+**D-004 — Yjs on the client, `yrs` on the server** · Accepted · Why: wire-compatible, mature offline/undo support, GC.
+Trade-off: tombstone memory; handled with GC, caps, compaction. Rejected: Automerge (heavier), custom CRDT (stretch goal only).
+
+**D-005 — Custom presence channel instead of Yjs awareness** · Accepted · Binary, coalesced at 20 Hz, lossy queue, never stored.
+Why: lower bandwidth/CPU, full control of backpressure. Trade-off: own protocol to maintain and fuzz.
+
+**D-006 — Pen points are ephemeral until pointer-up** · Accepted · Live points stream as lossy frames; one stroke object is committed.
+Why: small doc, fast sync. Trade-off: remote viewers see a live stroke that is replaced by the committed one.
+
+**D-007 — Vite React SPA, not Next.js** · Accepted · Why: the editor is a client-only app; static hosting on Cloudflare Pages is free
+and simple. Trade-off: no SSR for marketing pages (acceptable; landing is static).
+
+**D-008 — Custom Canvas2D renderer + rbush** · Accepted · Why: control over culling/caching; enough for 20k objects.
+Fallback if the 55 fps target fails in P15: Pixi.js or OffscreenCanvas worker.
+
+**D-009 — Clerk for auth; WS authenticated by single-use ticket** · Accepted · Browsers cannot set WS headers; tokens in URLs leak into
+logs. Ticket (30 s, single use, in-memory) issued over authenticated REST. Trade-off: tickets are per-node memory (fine for one node;
+revisit with sharding).
+
+**D-010 — Lazy user upsert from verified JWT, no Clerk webhook at first** · Accepted · Why: no public webhook needed locally.
+Display name/avatar via Clerk session-token custom claims (verify in P03). Account-deletion webhook added in P19.
+
+**D-011 — No auth bypass flag anywhere** · Accepted · Tests mint JWTs with a local RSA key and a mock JWKS. Why: bypass flags leak to prod.
+
+**D-012 — sqlx + plain SQL migrations, text columns with CHECK instead of Postgres enums** · Accepted · Why: simpler evolution, works
+identically on local Postgres and Supabase.
+
+**D-013 — Supabase used only as managed Postgres** · Accepted · RLS enabled deny-all on every table, plus a least-privilege app role.
+Why: all access goes through the Rust server; the Data API must not expose tables. Prod connection uses the session pooler or direct
+connection (never transaction-mode pooling with prepared statements).
+
+**D-014 — Snapshots/versions in object storage (`object_store`)** · Accepted · Local FS in dev, R2 in prod. Why: Supabase free DB is small;
+blobs are large. Update log stays in Postgres and is compacted.
+
+**D-015 — Wire = Yjs update V1, storage = update V2** · Accepted · Why: V1 is what y-protocols speaks; V2 is smaller at rest.
+
+**D-016 — Server-side export in Rust (`resvg`, `svg2pdf`)** · Accepted · One renderer path for all formats, no headless Chrome. v1 strokes are
+constant width with identical smoothing in TS and Rust for parity. Trade-off: pressure strokes deferred.
+
+**D-017 — Version restore is a forward edit** · Accepted · Why: all clients converge, nothing is rewritten. A `pre_restore` checkpoint is taken first.
+
+**D-018 — Object-count cap enforced softly after apply** · Accepted · A CRDT update cannot be cheaply rolled back. Hard caps on bytes
+pre-apply; object-count check post-apply disconnects the offender and makes the room read-only until under cap. Client UI blocks creation earlier.
+
+**D-019 — Cloudflare Pages for web; Rust server on a VM** · Accepted · Workers/Durable Objects cannot give native tokio + allocator control.
+
+**D-020 — Allocator undecided** · Open · Start with mimalloc; P18 benchmarks against jemalloc (RSS drift, p99) and records the winner here.
+
+**D-021 — Production deployment is the last phase** · Accepted · Everything must run fully locally first (user requirement).

@@ -2,17 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-/// Returns the core domain version wired into the store crate.
-pub fn core_version() -> &'static str {
-    inkroom_core::crate_version()
-}
+pub mod error;
+pub mod pool;
+pub mod repos;
 
-#[cfg(test)]
-mod tests {
-    use super::core_version;
-
-    #[test]
-    fn links_inkroom_core() {
-        assert_ne!(core_version(), "");
-    }
-}
+pub use error::StoreError;
+pub use pool::{
+    MIGRATOR, PoolConfig, check_health, connect_pool, connect_pool_lazy, run_migrations,
+};
+pub use repos::{
+    boards::{Board, BoardRepo, BoardWithRole, CreateBoard},
+    members::{BoardMember, BoardMemberProfile, MemberRepo},
+    users::{UpsertUser, User, UserRepo},
+};
+pub use sqlx::PgPool;

@@ -23,6 +23,9 @@ Copy the environment template and start Postgres:
 cp .env.example .env
 docker compose -f docker/compose.yml up -d db
 ```
+cargo run -p inkroom-server 
+
+pnpm --dir web dev
 
 Build and test the Rust workspace and web app:
 

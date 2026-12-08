@@ -71,3 +71,10 @@ export const ProblemDetailsSchema = z.object({
   requestId: z.string(),
 });
 export type ProblemDetails = z.infer<typeof ProblemDetailsSchema>;
+
+export const WsTicketResponseSchema = z.object({
+  ticket: z.string().min(1),
+  expiresAt: z.string(),
+  wsUrl: z.string().min(1),
+});
+export type WsTicketResponse = z.infer<typeof WsTicketResponseSchema>;

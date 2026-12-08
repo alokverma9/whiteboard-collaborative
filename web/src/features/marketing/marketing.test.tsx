@@ -83,9 +83,11 @@ function makeMockApi(overrides: Partial<ApiClient> = {}): ApiClient {
     getPlans: () => Promise.resolve(SAMPLE_PLANS),
     getMe: () => Promise.reject(new Error("unused")),
     listBoards: () => Promise.reject(new Error("unused")),
+    getBoard: () => Promise.reject(new Error("unused")),
     createBoard: () => Promise.reject(new Error("unused")),
     renameBoard: () => Promise.reject(new Error("unused")),
     deleteBoard: () => Promise.reject(new Error("unused")),
+    createWsTicket: () => Promise.reject(new Error("unused")),
     ...overrides,
   };
 }

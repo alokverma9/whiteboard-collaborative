@@ -10,3 +10,7 @@ export function useApi(): ApiClient {
   }
   return client;
 }
+
+export function useOptionalApi(): ApiClient | null {
+  return useContext(ApiContext);
+}

@@ -12,8 +12,14 @@ import {
 } from "./schema";
 
 export const LOCAL_ORIGIN = "inkroom:local";
+export const REMOTE_ORIGIN = "inkroom:remote";
 export const META_MAP_KEY = "meta";
 export const OBJECTS_MAP_KEY = "objects";
+
+export interface CreateBoardDocOptions {
+  readonly clientId?: number;
+  readonly initializeMeta?: boolean;
+}
 
 export interface ReadBoardResult {
   readonly schemaVersion: number;
@@ -22,21 +28,28 @@ export interface ReadBoardResult {
 }
 
 /**
- * Create a new in-memory board `Y.Doc` initialized with `meta.schemaVersion = 1`
- * and an empty `objects` `Y.Map`.
+ * Create a new in-memory board `Y.Doc`. When `initializeMeta` is true (default),
+ * initializes `meta.schemaVersion = 1` and `objects`; pass `initializeMeta: false`
+ * for freshly-joined synced docs so read-only viewers do not emit initial state writes.
  */
-export function createBoardDoc(clientId?: number): Y.Doc {
-  const doc = clientId !== undefined ? new Y.Doc({ guid: undefined }) : new Y.Doc();
-  if (clientId !== undefined) {
-    doc.clientID = clientId;
+export function createBoardDoc(clientIdOrOptions?: number | CreateBoardDocOptions): Y.Doc {
+  const opts: CreateBoardDocOptions =
+    typeof clientIdOrOptions === "number"
+      ? { clientId: clientIdOrOptions }
+      : (clientIdOrOptions ?? {});
+  const doc = opts.clientId !== undefined ? new Y.Doc({ guid: undefined }) : new Y.Doc();
+  if (opts.clientId !== undefined) {
+    doc.clientID = opts.clientId;
   }
-  doc.transact(() => {
-    const meta = doc.getMap(META_MAP_KEY);
-    if (meta.get("schemaVersion") === undefined) {
-      meta.set("schemaVersion", SCHEMA_VERSION);
-    }
-    doc.getMap(OBJECTS_MAP_KEY);
-  }, LOCAL_ORIGIN);
+  if (opts.initializeMeta ?? true) {
+    doc.transact(() => {
+      const meta = doc.getMap(META_MAP_KEY);
+      if (meta.get("schemaVersion") === undefined) {
+        meta.set("schemaVersion", SCHEMA_VERSION);
+      }
+      doc.getMap(OBJECTS_MAP_KEY);
+    }, LOCAL_ORIGIN);
+  }
   return doc;
 }
 
@@ -99,6 +112,10 @@ export function createObject(
   const createdAt = input.createdAt ?? Date.now();
 
   doc.transact(() => {
+    const meta = getMetaMap(doc);
+    if (meta.get("schemaVersion") === undefined) {
+      meta.set("schemaVersion", SCHEMA_VERSION);
+    }
     const objects = getObjectsMap(doc);
     const objMap = new Y.Map<unknown>();
 

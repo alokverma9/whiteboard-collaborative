@@ -145,4 +145,49 @@ describe("createApiClient", () => {
       isNetworkError: true,
     });
   });
+
+  it("fetches board metadata and resolves relative wsUrl from createWsTicket", async () => {
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: "01930000-0000-7000-8000-000000000010",
+            title: "Sprint Board",
+            visibility: "private",
+            ownerId: "01930000-0000-7000-8000-000000000001",
+            workspaceId: null,
+            myRole: "editor",
+            objectCount: 4,
+            updatedAt: "2026-12-08T10:00:00Z",
+            createdAt: "2026-12-08T09:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            ticket: "abc123",
+            expiresAt: "2026-12-08T10:00:30Z",
+            wsUrl: "/ws/boards/01930000-0000-7000-8000-000000000010?ticket=abc123",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const client = createApiClient({
+      baseUrl: "https://api.inkroom.example/",
+      getToken: () => Promise.resolve("jwt-token"),
+      fetchImpl,
+    });
+
+    const board = await client.getBoard("01930000-0000-7000-8000-000000000010");
+    expect(board.myRole).toBe("editor");
+
+    const ticket = await client.createWsTicket("01930000-0000-7000-8000-000000000010");
+    expect(ticket.wsUrl).toBe(
+      "wss://api.inkroom.example/ws/boards/01930000-0000-7000-8000-000000000010?ticket=abc123",
+    );
+  });
 });

@@ -2,6 +2,7 @@ export {
   LOCAL_ORIGIN,
   META_MAP_KEY,
   OBJECTS_MAP_KEY,
+  REMOTE_ORIGIN,
   computeZOrderUpdates,
   createBoardDoc,
   createObject,
@@ -13,6 +14,7 @@ export {
   readAllObjects,
   readObject,
   updateObject,
+  type CreateBoardDocOptions,
   type ReadBoardResult,
   type ZOrderDirection,
 } from "./doc";

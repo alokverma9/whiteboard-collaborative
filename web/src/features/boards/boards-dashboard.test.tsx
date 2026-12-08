@@ -71,6 +71,11 @@ function renderDashboard(apiOverrides: Partial<ApiClient>, deleteGraceMs = 5000)
     getMe: () => Promise.resolve(SAMPLE_ME),
     listBoards: () =>
       Promise.resolve({ items: [SAMPLE_BOARD_OWNED, SAMPLE_BOARD_SHARED], nextCursor: null }),
+    getBoard: (id) =>
+      Promise.resolve({
+        ...SAMPLE_BOARD_OWNED,
+        id,
+      }),
     createBoard: (title) =>
       Promise.resolve({
         ...SAMPLE_BOARD_OWNED,
@@ -84,6 +89,7 @@ function renderDashboard(apiOverrides: Partial<ApiClient>, deleteGraceMs = 5000)
         title,
       }),
     deleteBoard: () => Promise.resolve(undefined),
+    createWsTicket: () => Promise.reject(new Error("unused")),
     ...apiOverrides,
   };
 

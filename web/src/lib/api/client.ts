@@ -5,11 +5,13 @@ import {
   MeResponseSchema,
   PlansResponseSchema,
   ProblemDetailsSchema,
+  WsTicketResponseSchema,
   type Board,
   type BoardScope,
   type ListBoardsResponse,
   type MeResponse,
   type PlansResponse,
+  type WsTicketResponse,
 } from "./types";
 
 export interface ApiErrorInit {
@@ -105,14 +107,25 @@ export interface ApiClient {
     params: { scope: BoardScope; limit?: number; cursor?: string | null },
     signal?: AbortSignal,
   ) => Promise<ListBoardsResponse>;
+  getBoard: (boardId: string, signal?: AbortSignal) => Promise<Board>;
   createBoard: (title: string) => Promise<Board>;
   renameBoard: (boardId: string, title: string) => Promise<Board>;
   deleteBoard: (boardId: string) => Promise<void>;
+  createWsTicket: (boardId: string, signal?: AbortSignal) => Promise<WsTicketResponse>;
 }
 
 export function normalizeBaseUrl(rawUrl: string | undefined): string {
   const trimmed = (rawUrl ?? "http://localhost:8080").trim();
   return trimmed.replace(/\/+$/, "");
+}
+
+export function resolveWebSocketUrl(apiBaseUrl: string, wsUrl: string): string {
+  if (wsUrl.startsWith("ws://") || wsUrl.startsWith("wss://")) {
+    return wsUrl;
+  }
+  const base = new URL(apiBaseUrl);
+  base.protocol = base.protocol === "https:" ? "wss:" : "ws:";
+  return new URL(wsUrl, base).toString();
 }
 
 export function createApiClient({
@@ -224,6 +237,11 @@ export function createApiClient({
         ...(signal !== undefined ? { signal } : {}),
       });
     },
+    getBoard: (boardId, signal) =>
+      requestJson(`/api/v1/boards/${encodeURIComponent(boardId)}`, BoardSchema, {
+        auth: true,
+        ...(signal !== undefined ? { signal } : {}),
+      }),
     createBoard: (title) =>
       requestJson("/api/v1/boards", BoardSchema, {
         auth: true,
@@ -241,6 +259,21 @@ export function createApiClient({
         auth: true,
         method: "DELETE",
       });
+    },
+    createWsTicket: async (boardId, signal) => {
+      const ticket = await requestJson(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/ws-ticket`,
+        WsTicketResponseSchema,
+        {
+          auth: true,
+          method: "POST",
+          ...(signal !== undefined ? { signal } : {}),
+        },
+      );
+      return {
+        ...ticket,
+        wsUrl: resolveWebSocketUrl(normalizedBase, ticket.wsUrl),
+      };
     },
   };
 }

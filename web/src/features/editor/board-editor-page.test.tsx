@@ -672,9 +672,236 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     await waitFor(() => {
       expect(screen.getAllByText(ERROR_CONTENT.removedFromBoard).length).toBeGreaterThanOrEqual(1);
     });
+    expect(screen.getByTestId("access-revoked-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("download-local-copy-button")).toBeInTheDocument();
     expect(screen.getByTestId("connection-status-chip")).toHaveAttribute(
       "data-status",
       "disconnected",
     );
+  });
+
+  it("shows offline banner, back-online toast on reconnect, and doc limit warning when plan cap exceeded", async () => {
+    const sockets: {
+      readyState: number;
+      binaryType: string;
+      onopen: ((ev: Event) => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onerror: ((ev: Event) => void) | null;
+      onclose: ((ev: CloseEvent) => void) | null;
+      sent: Uint8Array[];
+      send: (data: string | Blob | BufferSource) => void;
+      close: () => void;
+    }[] = [];
+
+    const apiClient: ApiClient = {
+      getPlans: () => Promise.resolve({ plans: [] }),
+      getMe: () =>
+        Promise.resolve({
+          id: "01930000-0000-7000-8000-0000000000aa",
+          displayName: "Ada Lovelace",
+          avatarUrl: null,
+          plan: "free",
+          boardCount: 1,
+          limits: {
+            tier: "free",
+            maxBoards: 3,
+            maxCollaboratorsPerBoard: 3,
+            maxObjectsPerBoard: 1,
+            maxDocBytes: 1_000_000,
+            exportFormats: ["png", "svg"],
+            versionHistoryDays: null,
+            workspacesEnabled: false,
+            configurable: false,
+          },
+        }),
+      listBoards: () => Promise.resolve({ items: [], nextCursor: null }),
+      getBoard: (id) =>
+        Promise.resolve({
+          id,
+          title: "Offline Board",
+          visibility: "private",
+          ownerId: "01930000-0000-7000-8000-0000000000aa",
+          workspaceId: null,
+          myRole: "owner",
+          objectCount: 0,
+          updatedAt: "2026-01-01T00:00:00.000Z",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        }),
+      createBoard: () => Promise.reject(new Error("unused")),
+      renameBoard: () => Promise.reject(new Error("unused")),
+      deleteBoard: () => Promise.resolve(undefined),
+      listMembers: () => Promise.resolve([]),
+      updateMemberRole: () => Promise.reject(new Error("unused")),
+      removeMember: () => Promise.resolve(undefined),
+      listShareLinks: () => Promise.resolve([]),
+      createShareLink: () => Promise.reject(new Error("unused")),
+      revokeShareLink: () => Promise.resolve(undefined),
+      redeemShareLink: () => Promise.reject(new Error("unused")),
+      createWsTicket: () =>
+        Promise.resolve({
+          ticket: "t-offline",
+          expiresAt: "2026-01-01T00:01:00.000Z",
+          wsUrl: "ws://localhost:8080/ws/boards/01930000-0000-7000-8000-000000000001?ticket=t",
+        }),
+    };
+
+    const ctrlRef: { current: BoardController | null } = { current: null };
+    const createObjectUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:local-copy");
+    const revokeObjectUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+
+    try {
+      render(
+        <ThemeProvider>
+          <TooltipProvider>
+            <ToastProvider>
+              <AuthProvider sessionOverride={SIGNED_IN}>
+                <ApiProvider client={apiClient}>
+                  <MemoryRouter initialEntries={["/b/01930000-0000-7000-8000-000000000001"]}>
+                    <Routes>
+                      <Route
+                        path="/b/:id"
+                        element={
+                          <BoardEditorPage
+                            onControllerReady={(ctrl) => {
+                              ctrlRef.current = ctrl;
+                            }}
+                            createWebSocket={() => {
+                              const sock = {
+                                readyState: 0,
+                                binaryType: "arraybuffer",
+                                onopen: null as ((ev: Event) => void) | null,
+                                onmessage: null as ((ev: MessageEvent) => void) | null,
+                                onerror: null as ((ev: Event) => void) | null,
+                                onclose: null as ((ev: CloseEvent) => void) | null,
+                                sent: [] as Uint8Array[],
+                                send(data: string | Blob | BufferSource) {
+                                  if (data instanceof Uint8Array) {
+                                    sock.sent.push(new Uint8Array(data));
+                                  }
+                                },
+                                close() {
+                                  sock.readyState = 3;
+                                },
+                              };
+                              sockets.push(sock);
+                              return sock;
+                            }}
+                          />
+                        }
+                      />
+                    </Routes>
+                  </MemoryRouter>
+                </ApiProvider>
+              </AuthProvider>
+            </ToastProvider>
+          </TooltipProvider>
+        </ThemeProvider>,
+      );
+
+      await waitFor(() => {
+        expect(sockets.length).toBeGreaterThanOrEqual(1);
+      });
+
+      const completeSync = (sock: (typeof sockets)[number]) => {
+        sock.readyState = 1;
+        sock.onopen?.(new Event("open"));
+        const s1 = encodeSyncStep1(new Uint8Array([0]));
+        const s2 = encodeSyncStep2(new Uint8Array([0, 0]));
+        if (s1) sock.onmessage?.({ data: s1.slice().buffer } as MessageEvent);
+        if (s2) sock.onmessage?.({ data: s2.slice().buffer } as MessageEvent);
+      };
+
+      act(() => {
+        const firstSocket = sockets[0];
+        if (firstSocket !== undefined) {
+          completeSync(firstSocket);
+        }
+      });
+
+      await waitFor(() => {
+        expect(screen.getByText(EDITOR_CONTENT.statusChip.connected)).toBeInTheDocument();
+      });
+
+      // Simulate browser going offline -> persistent offline banner appears
+      act(() => {
+        window.dispatchEvent(new Event("offline"));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("offline-banner")).toHaveTextContent(
+          EDITOR_CONTENT.offlineBanner,
+        );
+      });
+
+      // Draw 2 rectangles while offline (exceeds maxObjectsPerBoard: 1)
+      fireEvent.keyDown(window, { key: "r" });
+      const canvas = screen.getByLabelText(EDITOR_CONTENT.canvasAriaLabel);
+      for (let i = 0; i < 2; i += 1) {
+        const offset = i * 100;
+        fireEvent.pointerDown(canvas, {
+          clientX: 100 + offset,
+          clientY: 100,
+          button: 0,
+          pointerId: 1,
+        });
+        fireEvent.pointerMove(canvas, {
+          clientX: 160 + offset,
+          clientY: 160,
+          button: 0,
+          pointerId: 1,
+        });
+        fireEvent.pointerUp(canvas, {
+          clientX: 160 + offset,
+          clientY: 160,
+          button: 0,
+          pointerId: 1,
+        });
+      }
+      expect(ctrlRef.current?.getObjects()).toHaveLength(2);
+
+      await waitFor(
+        () => {
+          expect(screen.getByTestId("doc-limit-banner")).toHaveTextContent(
+            EDITOR_CONTENT.docLimitWarning,
+          );
+        },
+        { timeout: 2500 },
+      );
+
+      // Simulate browser coming back online -> reconnects and shows back-online toast
+      act(() => {
+        window.dispatchEvent(new Event("online"));
+      });
+      await waitFor(() => {
+        expect(sockets.length).toBeGreaterThanOrEqual(2);
+      });
+      act(() => {
+        const latestSocket = sockets[sockets.length - 1];
+        if (latestSocket !== undefined) {
+          completeSync(latestSocket);
+        }
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId("offline-banner")).not.toBeInTheDocument();
+        expect(screen.getAllByText(EDITOR_CONTENT.backOnlineToast).length).toBeGreaterThanOrEqual(
+          1,
+        );
+      });
+
+      // Simulate server rejecting with 4403 -> revoked banner + local copy download works
+      act(() => {
+        const latestSocket = sockets[sockets.length - 1];
+        latestSocket?.onclose?.(new CloseEvent("close", { code: 4403, reason: "forbidden" }));
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("access-revoked-banner")).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByTestId("download-local-copy-button"));
+      expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+      expect(revokeObjectUrlSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
   });
 });

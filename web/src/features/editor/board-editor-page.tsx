@@ -1,6 +1,17 @@
-import { Eye, Grid3x3, HelpCircle, Minus, Plus, Share2 } from "lucide-react";
+import {
+  AlertTriangle,
+  Download,
+  Eye,
+  Grid3x3,
+  HelpCircle,
+  Minus,
+  Plus,
+  Share2,
+  WifiOff,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useParams } from "react-router";
+import { Link, useParams } from "react-router";
+import * as Y from "yjs";
 import { z } from "zod";
 import { NotFoundPage } from "../../app/not-found-page";
 import { ErrorBanner } from "../../components/error-banner";
@@ -13,7 +24,15 @@ import { ApiError } from "../../lib/api/client";
 import type { Board } from "../../lib/api/types";
 import { useAuthSession } from "../../lib/auth/auth-context";
 import { EDITOR_CONTENT, ERROR_CONTENT, SHARE_CONTENT } from "../../lib/content/strings";
-import type { BoardObject, StickyObject, TextObject, ZOrderDirection } from "../../lib/crdt";
+import {
+  buildLocalBoardSnapshot,
+  downloadLocalBoardSnapshot,
+  openBoardOfflinePersistence,
+  type BoardObject,
+  type StickyObject,
+  type TextObject,
+  type ZOrderDirection,
+} from "../../lib/crdt";
 import { BoardWsProvider, type ConnectionStatus, type WebSocketLike } from "../../lib/ws";
 import { PresenceSendThrottler, presenceColorForUser, type RemotePeerInfo } from "../presence";
 import { ShareDialog } from "../sharing/share-dialog";
@@ -26,6 +45,12 @@ import { StyleInspector } from "./style-inspector";
 import { TextOverlay } from "./text-overlay";
 
 const BoardIdParamSchema = z.uuid();
+
+const DEFAULT_DOC_LIMITS = {
+  maxObjectsPerBoard: 2_000 as number | null,
+  maxDocBytes: 2 * 1024 * 1024,
+};
+const DOC_SIZE_CHECK_INTERVAL_MS = 1_000;
 
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
@@ -89,6 +114,7 @@ export function BoardEditorPage({
     readonly avatarUrl: string | null;
   } | null>(null);
   const [fatalBoardError, setFatalBoardError] = useState<unknown>(null);
+  const [docCapExceeded, setDocCapExceeded] = useState(false);
 
   const effectiveReadOnly = readOnly ?? (serverReadOnly || localReadOnlyPreview);
 
@@ -129,8 +155,10 @@ export function BoardEditorPage({
     setRemoteCollaborators([]);
     setLocalPresenceUser(null);
     setFatalBoardError(null);
+    setDocCapExceeded(false);
     useEditorStore.getState().resetForBoard(readOnly ?? false);
     let controller: BoardController | null = null;
+    let unmounted = false;
     const syncUiOverlays = () => {
       if (controller === null) return;
       const { selectedIds, editingObjectId } = useEditorStore.getState();
@@ -153,6 +181,47 @@ export function BoardEditorPage({
     });
     controllerRef.current = controller;
     onControllerReady?.(controller);
+
+    const offlinePersistence = openBoardOfflinePersistence({
+      boardId,
+      doc: controller.doc,
+    });
+
+    let planLimits = { ...DEFAULT_DOC_LIMITS };
+    let sizeCheckTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastSizeCheckAt = 0;
+
+    const evaluateDocCap = () => {
+      if (unmounted) return;
+      lastSizeCheckAt = Date.now();
+      const docBytes = Y.encodeStateAsUpdate(controller.doc).byteLength;
+      const objCount = useEditorStore.getState().objectCount;
+      const overBytes = docBytes > planLimits.maxDocBytes;
+      const overObjects =
+        planLimits.maxObjectsPerBoard !== null && objCount > planLimits.maxObjectsPerBoard;
+      setDocCapExceeded(overBytes || overObjects);
+    };
+
+    const scheduleDocCapCheck = () => {
+      if (unmounted) return;
+      const elapsed = Date.now() - lastSizeCheckAt;
+      if (elapsed >= DOC_SIZE_CHECK_INTERVAL_MS) {
+        if (sizeCheckTimer !== null) {
+          clearTimeout(sizeCheckTimer);
+          sizeCheckTimer = null;
+        }
+        evaluateDocCap();
+        return;
+      }
+      if (sizeCheckTimer === null) {
+        sizeCheckTimer = setTimeout(() => {
+          sizeCheckTimer = null;
+          evaluateDocCap();
+        }, DOC_SIZE_CHECK_INTERVAL_MS - elapsed);
+      }
+    };
+
+    controller.doc.on("afterTransaction", scheduleDocCapCheck);
 
     const unsubscribeStore = useEditorStore.subscribe((state, prev) => {
       if (
@@ -226,6 +295,7 @@ export function BoardEditorPage({
 
     let provider: BoardWsProvider | null = null;
     let presenceThrottler: PresenceSendThrottler | null = null;
+    let wasDisconnected = false;
     const metaAbort = new AbortController();
 
     if (apiClient !== null) {
@@ -268,18 +338,27 @@ export function BoardEditorPage({
         onStatusChange: (status) => {
           setConnectionStatus(status);
           if (status === "connected") {
-            useEditorStore
-              .getState()
-              .announce(
-                EDITOR_CONTENT.announcements.connectionStatusChanged(
-                  EDITOR_CONTENT.statusChip.connected,
-                ),
-              );
+            if (wasDisconnected) {
+              wasDisconnected = false;
+              useEditorStore.getState().announce(EDITOR_CONTENT.backOnlineToast);
+              toastRef.current?.pushToast({ title: EDITOR_CONTENT.backOnlineToast });
+            } else {
+              useEditorStore
+                .getState()
+                .announce(
+                  EDITOR_CONTENT.announcements.connectionStatusChanged(
+                    EDITOR_CONTENT.statusChip.connected,
+                  ),
+                );
+            }
           } else if (
             status === "reconnecting" ||
             status === "offline" ||
             status === "disconnected"
           ) {
+            if (status === "offline" || status === "reconnecting") {
+              wasDisconnected = true;
+            }
             presenceThrottler?.resetSequence();
             if (controller.clearPresence()) {
               setRemoteCollaborators([]);
@@ -377,12 +456,22 @@ export function BoardEditorPage({
         presenceThrottler?.push(input);
       });
       setConnectionStatus(provider.getStatus());
-      provider.connect();
+      // Load local IndexedDB copy before opening WS so SYNC_STEP1 includes offline edits.
+      void offlinePersistence.whenSynced.then(() => {
+        if (unmounted) return;
+        evaluateDocCap();
+        provider?.connect();
+      });
       void syncBoardRole();
       void apiClient
         .getMe(metaAbort.signal)
         .then((me) => {
           if (metaAbort.signal.aborted) return;
+          planLimits = {
+            maxObjectsPerBoard: me.limits.maxObjectsPerBoard,
+            maxDocBytes: me.limits.maxDocBytes,
+          };
+          evaluateDocCap();
           setLocalPresenceUser({
             id: me.id,
             name: me.displayName,
@@ -395,7 +484,14 @@ export function BoardEditorPage({
     }
 
     return () => {
+      unmounted = true;
       metaAbort.abort();
+      if (sizeCheckTimer !== null) {
+        clearTimeout(sizeCheckTimer);
+        sizeCheckTimer = null;
+      }
+      controller.doc.off("afterTransaction", scheduleDocCapCheck);
+      void offlinePersistence.dispose();
       controller.setLiveStrokeEmitter(null);
       controller.setLocalPresenceEmitter(null);
       presenceThrottler?.dispose();
@@ -630,6 +726,18 @@ export function BoardEditorPage({
     }
   }, []);
 
+  const handleDownloadLocalCopy = useCallback(() => {
+    if (!parsedId.success) return;
+    const objects = controllerRef.current?.getObjects() ?? [];
+    const snapshot = buildLocalBoardSnapshot({
+      boardId: parsedId.data,
+      title: boardMeta?.title ?? "Untitled board",
+      objects,
+    });
+    downloadLocalBoardSnapshot(snapshot);
+    toastRef.current?.pushToast({ title: EDITOR_CONTENT.localCopyDownloaded });
+  }, [parsedId, boardMeta]);
+
   const avatarUsers = useMemo(() => {
     const out: { id: string; name: string; avatarUrl?: string | null; color?: string }[] = [];
     const seenIds = new Set<string>();
@@ -711,6 +819,63 @@ export function BoardEditorPage({
           <p className="rounded-lg border border-hairline bg-surface-1/90 px-4 py-2 type-body text-ink-muted">
             {EDITOR_CONTENT.emptyHint}
           </p>
+        </div>
+      )}
+
+      {(accessRevoked || connectionStatus === "offline" || docCapExceeded) && (
+        <div className="pointer-events-none absolute top-3 left-1/2 z-10 flex w-full max-w-xl -translate-x-1/2 flex-col items-center gap-2 px-4">
+          {accessRevoked && (
+            <div
+              role="alert"
+              data-testid="access-revoked-banner"
+              className="pointer-events-auto flex w-full items-center justify-between gap-3 rounded-lg border border-danger/30 bg-surface-1 px-3 py-2 shadow-[var(--menu-shadow)]"
+            >
+              <div className="flex items-center gap-2 type-caption text-ink">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-danger" aria-hidden="true" />
+                <span>{ERROR_CONTENT.removedFromBoard}</span>
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={handleDownloadLocalCopy}
+                data-testid="download-local-copy-button"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{EDITOR_CONTENT.exportLocalCopy}</span>
+              </Button>
+            </div>
+          )}
+
+          {!accessRevoked && connectionStatus === "offline" && (
+            <div
+              role="status"
+              data-testid="offline-banner"
+              className="pointer-events-auto flex items-center gap-2 rounded-lg border border-warning/40 bg-surface-1 px-3 py-2 type-caption text-ink shadow-[var(--menu-shadow)]"
+            >
+              <WifiOff className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
+              <span>{EDITOR_CONTENT.offlineBanner}</span>
+            </div>
+          )}
+
+          {!accessRevoked && docCapExceeded && (
+            <div
+              role="status"
+              data-testid="doc-limit-banner"
+              className="pointer-events-auto flex w-full items-center justify-between gap-3 rounded-lg border border-warning/40 bg-surface-1 px-3 py-2 shadow-[var(--menu-shadow)]"
+            >
+              <div className="flex items-center gap-2 type-caption text-ink">
+                <AlertTriangle className="h-4 w-4 shrink-0 text-warning" aria-hidden="true" />
+                <span>{EDITOR_CONTENT.docLimitWarning}</span>
+              </div>
+              <Link
+                to="/pricing"
+                className="inline-flex h-7 shrink-0 items-center rounded-md border border-hairline bg-surface-2 px-2.5 type-caption font-medium text-ink transition-colors hover:bg-surface-3 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+              >
+                {EDITOR_CONTENT.docLimitUpgrade}
+              </Link>
+            </div>
+          )}
         </div>
       )}
 

@@ -221,6 +221,14 @@ export const EDITOR_CONTENT = {
   inspectorAriaLabel: "Object properties",
   viewOnlyBanner: "You have view-only access to this board.",
   viewOnlyToggleLabel: "View-only preview",
+  offlineBanner:
+    "You're offline. Changes are saved on this device and will sync when you reconnect.",
+  backOnlineToast: "Back online. Your changes are synced.",
+  exportLocalCopy: "Download local copy",
+  localCopyDownloaded: "Local copy downloaded.",
+  docLimitWarning:
+    "This board exceeds your plan limit. Some changes may not sync until you reduce its size or upgrade.",
+  docLimitUpgrade: "Upgrade",
   statusChip: {
     ariaLabel: "Sync status",
     connected: "Connected",

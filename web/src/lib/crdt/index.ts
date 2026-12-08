@@ -65,3 +65,21 @@ export {
   type StrokeObject,
   type TextObject,
 } from "./schema";
+export {
+  BOARD_DB_PREFIX,
+  DEFAULT_MAX_CACHE_BYTES,
+  DEFAULT_MAX_CACHED_BOARDS,
+  OFFLINE_CACHE_META_KEY,
+  boardDbName,
+  openBoardOfflinePersistence,
+  updateOfflineBoardCache,
+  type BoardOfflinePersistenceHandle,
+  type BoardOfflinePersistenceOptions,
+  type IndexeddbPersistenceLike,
+  type OfflineBoardCacheEntry,
+} from "./offline-persistence";
+export {
+  buildLocalBoardSnapshot,
+  downloadLocalBoardSnapshot,
+  type LocalBoardSnapshot,
+} from "./local-export";

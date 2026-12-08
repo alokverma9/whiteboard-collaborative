@@ -29,6 +29,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router": "^7.18.7",
+    "y-indexeddb": "^9.0.12",
     "yjs": "^13.6.33",
     "zod": "^4.6.7",
     "zustand": "^5.1.0"

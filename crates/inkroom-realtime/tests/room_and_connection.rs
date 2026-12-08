@@ -1136,3 +1136,205 @@ async fn shutdown_all_flushes_dirty_rooms_and_notifies_peers() {
         inkroom_realtime::protocol::ControlCode::ServerRestarting
     );
 }
+
+#[tokio::test]
+async fn pre_apply_byte_cap_rejects_and_disconnects_offender_4413() {
+    use inkroom_core::plans::PlanTier;
+
+    let mut limits = PlanTier::Free.limits();
+    limits.max_doc_bytes = 60;
+
+    let cfg = RoomConfig {
+        default_plan_limits: Some(limits),
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+
+    let offender_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Offender".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let bystander_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Bystander".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (sink_o, stream_o, in_o, mut out_o) = memory_ws_pair();
+    let conn_o = tokio::spawn(run_connection(sink_o, stream_o, offender_sub, cfg.clone()));
+
+    let (sink_b, stream_b, in_b, mut out_b) = memory_ws_pair();
+    let conn_b = tokio::spawn(run_connection(sink_b, stream_b, bystander_sub, cfg.clone()));
+
+    // Drain initial SYNC_STEP1 / PresenceBatch on bystander and offender.
+    let _ = out_o.recv().await.unwrap();
+    let _ = out_b.recv().await.unwrap();
+
+    // Send a large update (> 60 bytes) -> rejected pre-apply with CONTROL limit_reached + 4413.
+    let big_update = make_object_insert_v1(&"x".repeat(80));
+    assert!(big_update.len() > 60);
+    let raw_big = Frame::Update(big_update)
+        .encode(cfg.max_frame_bytes)
+        .unwrap();
+    in_o.send(WsMessage::Binary(raw_big)).await.unwrap();
+
+    let mut saw_limit_reached = false;
+    let mut close_code = None;
+    while let Some(msg) = out_o.recv().await {
+        match msg {
+            WsMessage::Binary(bytes) => {
+                if let Frame::Control(ctrl) = Frame::decode(&bytes, cfg.max_frame_bytes).unwrap()
+                    && ctrl.code == inkroom_realtime::protocol::ControlCode::LimitReached
+                {
+                    saw_limit_reached = true;
+                }
+            }
+            WsMessage::Close(Some((code, _))) => {
+                close_code = Some(code);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_limit_reached);
+    assert_eq!(close_code, Some(4413));
+    assert_eq!(conn_o.await.unwrap(), CloseReason::TooLarge);
+
+    // Bystander never received the rejected update.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    while let Ok(msg) = out_b.try_recv() {
+        if let WsMessage::Binary(bytes) = msg {
+            assert!(
+                !matches!(
+                    Frame::decode(&bytes, cfg.max_frame_bytes).unwrap(),
+                    Frame::Update(_)
+                ),
+                "oversized update must not be fanned out"
+            );
+        }
+    }
+
+    in_b.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(conn_b.await.unwrap(), CloseReason::Normal);
+}
+
+#[tokio::test]
+async fn post_apply_object_cap_disconnects_offender_and_locks_room_read_only() {
+    use inkroom_core::plans::PlanTier;
+
+    let mut limits = PlanTier::Free.limits();
+    limits.max_objects_per_board = Some(2);
+
+    let cfg = RoomConfig {
+        default_plan_limits: Some(limits),
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+
+    let offender_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Offender".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let peer_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Peer".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (sink_o, stream_o, in_o, mut out_o) = memory_ws_pair();
+    let conn_o = tokio::spawn(run_connection(sink_o, stream_o, offender_sub, cfg.clone()));
+
+    let (sink_p, stream_p, in_p, mut out_p) = memory_ws_pair();
+    let conn_p = tokio::spawn(run_connection(sink_p, stream_p, peer_sub, cfg.clone()));
+
+    let _ = out_o.recv().await.unwrap();
+    let _ = out_p.recv().await.unwrap();
+
+    // Insert 2 objects (within cap) -> succeeds.
+    for key in ["o1", "o2"] {
+        let raw = Frame::Update(make_object_insert_v1(key))
+            .encode(cfg.max_frame_bytes)
+            .unwrap();
+        in_o.send(WsMessage::Binary(raw)).await.unwrap();
+    }
+
+    // 3rd object crosses cap (3 > 2) -> offender gets CONTROL limit_reached + 4413, room turns read-only.
+    let raw3 = Frame::Update(make_object_insert_v1("o3"))
+        .encode(cfg.max_frame_bytes)
+        .unwrap();
+    in_o.send(WsMessage::Binary(raw3)).await.unwrap();
+
+    let mut offender_saw_limit = false;
+    let mut offender_close_code = None;
+    while let Some(msg) = out_o.recv().await {
+        match msg {
+            WsMessage::Binary(bytes) => {
+                if let Frame::Control(ctrl) = Frame::decode(&bytes, cfg.max_frame_bytes).unwrap()
+                    && ctrl.code == inkroom_realtime::protocol::ControlCode::LimitReached
+                {
+                    offender_saw_limit = true;
+                }
+            }
+            WsMessage::Close(Some((code, _))) => {
+                offender_close_code = Some(code);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(offender_saw_limit);
+    assert_eq!(offender_close_code, Some(4413));
+    assert_eq!(conn_o.await.unwrap(), CloseReason::TooLarge);
+
+    // Peer tries to insert a 4th object -> rejected with CONTROL limit_reached (room read-only).
+    let raw4 = Frame::Update(make_object_insert_v1("o4"))
+        .encode(cfg.max_frame_bytes)
+        .unwrap();
+    in_p.send(WsMessage::Binary(raw4)).await.unwrap();
+
+    let peer_saw_limit = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(msg) = out_p.recv().await {
+            if let WsMessage::Binary(bytes) = msg
+                && let Frame::Control(ctrl) = Frame::decode(&bytes, cfg.max_frame_bytes).unwrap()
+                && ctrl.code == inkroom_realtime::protocol::ControlCode::LimitReached
+            {
+                return true;
+            }
+        }
+        false
+    })
+    .await
+    .unwrap();
+    assert!(peer_saw_limit);
+
+    in_p.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(conn_p.await.unwrap(), CloseReason::Normal);
+}

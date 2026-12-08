@@ -84,6 +84,8 @@ pub struct RoomConfig {
     pub compaction_tail_bytes: usize,
     /// Maximum time allowed for flushing all active rooms during shutdown (default 15 s).
     pub shutdown_flush_timeout: Duration,
+    /// Optional fallback plan limits when running without a persistence backend (for tests).
+    pub default_plan_limits: Option<inkroom_core::plans::PlanLimits>,
 }
 
 impl Default for RoomConfig {
@@ -110,6 +112,7 @@ impl Default for RoomConfig {
             compaction_tail_rows: 500,
             compaction_tail_bytes: 2 * 1024 * 1024,
             shutdown_flush_timeout: Duration::from_secs(15),
+            default_plan_limits: None,
         }
     }
 }
@@ -564,6 +567,7 @@ struct RoomActor {
     compaction_retry_attempts: u32,
     compaction_retry_until: Option<tokio::time::Instant>,
     lifecycle: RoomLifecycle,
+    doc_limit_read_only: bool,
     in_flight_persist: Option<tokio::task::JoinHandle<PersistJobOutcome>>,
     created_at: Instant,
     first_join_recorded: bool,
@@ -592,6 +596,7 @@ impl RoomActor {
             skip_gc: false,
             ..Options::default()
         });
+        let plan_limits = config.default_plan_limits.clone();
         Self {
             board_id,
             instance_id,
@@ -602,7 +607,7 @@ impl RoomActor {
             persistence,
             snapshot_semaphore,
             doc,
-            plan_limits: None,
+            plan_limits,
             highest_persisted_update_id: 0,
             tail_rows: 0,
             tail_bytes: 0,
@@ -616,6 +621,7 @@ impl RoomActor {
             compaction_retry_attempts: 0,
             compaction_retry_until: None,
             lifecycle: RoomLifecycle::Active,
+            doc_limit_read_only: false,
             in_flight_persist: None,
             created_at: Instant::now(),
             first_join_recorded: false,
@@ -665,6 +671,7 @@ impl RoomActor {
         self.tail_bytes = summary.tail_bytes;
         self.object_count = summary.object_count;
         self.estimated_doc_bytes = summary.doc_bytes;
+        self.doc_limit_read_only = self.exceeds_object_cap();
         Ok(())
     }
 
@@ -821,50 +828,7 @@ impl RoomActor {
         let strikes = StrikeCounter::new(self.config.max_strikes);
 
         // Snapshot existing peer joins & server state vector BEFORE mutating connections.
-        let initial_joins: Vec<PresenceJoin> = self
-            .connections
-            .iter()
-            .take(MAX_PRESENCE_JOINS)
-            .map(|(&id, peer)| PresenceJoin {
-                conn_id: id,
-                user_id: peer.user_id,
-                name: truncate_utf8(&peer.display_name, crate::protocol::MAX_PRESENCE_NAME_BYTES),
-                color: peer.color.clone(),
-            })
-            .collect();
-        let initial_cursors: Vec<PresenceCursor> = self
-            .connections
-            .iter()
-            .filter_map(|(&id, peer)| {
-                peer.cursor.map(|(x, y, tool)| PresenceCursor {
-                    conn_id: id,
-                    x,
-                    y,
-                    tool,
-                })
-            })
-            .take(MAX_PRESENCE_CURSORS)
-            .collect();
-
-        let sv_bytes = {
-            let txn = self.doc.transact();
-            txn.state_vector().encode_v1()
-        };
-        let sync_step1 = encode_raw_yjs_frame(FrameType::SyncStep1, &sv_bytes);
-        let _ = reliable_tx.try_send(sync_step1);
-        metrics::record_frame_out(FrameType::SyncStep1);
-
-        if !initial_joins.is_empty() || !initial_cursors.is_empty() {
-            let batch = Frame::PresenceBatch(PresenceBatch {
-                cursors: initial_cursors,
-                joins: initial_joins,
-                leaves: Vec::new(),
-            });
-            if let Ok(encoded) = batch.encode(self.config.max_frame_bytes) {
-                let _ = reliable_tx.try_send(encoded);
-                metrics::record_frame_out(FrameType::PresenceBatch);
-            }
-        }
+        self.send_initial_join_frames(&reliable_tx, identity.role);
 
         let join_notice = PresenceJoin {
             conn_id,
@@ -912,6 +876,64 @@ impl RoomActor {
             strikes,
             room: self.handle.clone(),
         })
+    }
+
+    fn send_initial_join_frames(&self, reliable_tx: &mpsc::Sender<Bytes>, role: Role) {
+        let initial_joins: Vec<PresenceJoin> = self
+            .connections
+            .iter()
+            .take(MAX_PRESENCE_JOINS)
+            .map(|(&id, peer)| PresenceJoin {
+                conn_id: id,
+                user_id: peer.user_id,
+                name: truncate_utf8(&peer.display_name, crate::protocol::MAX_PRESENCE_NAME_BYTES),
+                color: peer.color.clone(),
+            })
+            .collect();
+        let initial_cursors: Vec<PresenceCursor> = self
+            .connections
+            .iter()
+            .filter_map(|(&id, peer)| {
+                peer.cursor.map(|(x, y, tool)| PresenceCursor {
+                    conn_id: id,
+                    x,
+                    y,
+                    tool,
+                })
+            })
+            .take(MAX_PRESENCE_CURSORS)
+            .collect();
+
+        let sv_bytes = {
+            let txn = self.doc.transact();
+            txn.state_vector().encode_v1()
+        };
+        let sync_step1 = encode_raw_yjs_frame(FrameType::SyncStep1, &sv_bytes);
+        let _ = reliable_tx.try_send(sync_step1);
+        metrics::record_frame_out(FrameType::SyncStep1);
+
+        if self.doc_limit_read_only && can(role, Action::EditContent) {
+            let limit_frame = Frame::Control(ControlMessage {
+                code: ControlCode::LimitReached,
+                detail: "Board object limit reached; board is read-only.".to_owned(),
+            });
+            if let Ok(encoded) = limit_frame.encode(self.config.max_frame_bytes) {
+                let _ = reliable_tx.try_send(encoded);
+                metrics::record_frame_out(FrameType::Control);
+            }
+        }
+
+        if !initial_joins.is_empty() || !initial_cursors.is_empty() {
+            let batch = Frame::PresenceBatch(PresenceBatch {
+                cursors: initial_cursors,
+                joins: initial_joins,
+                leaves: Vec::new(),
+            });
+            if let Ok(encoded) = batch.encode(self.config.max_frame_bytes) {
+                let _ = reliable_tx.try_send(encoded);
+                metrics::record_frame_out(FrameType::PresenceBatch);
+            }
+        }
     }
 
     fn remove_peer(&mut self, conn_id: u32, reason: Option<CloseReason>) {
@@ -973,39 +995,11 @@ impl RoomActor {
     }
 
     fn handle_sync_step2(&mut self, conn_id: u32, sender_role: Role, update_payload: &[u8]) {
-        let Ok(update) = decode_yjs_update(update_payload) else {
-            self.record_peer_strike(conn_id);
-            return;
-        };
         // Empty Yjs V1 update (`[0, 0]`) means client had no missing changes to send.
         if update_payload == [0, 0] {
             return;
         }
-        if !can(sender_role, Action::EditContent) {
-            metrics::record_viewer_write_dropped();
-            self.send_control_to_peer(
-                conn_id,
-                ControlCode::ReadOnly,
-                "Viewers have read-only access to this board.",
-            );
-            return;
-        }
-        if self.is_persistence_buffer_full() {
-            self.send_control_to_peer(
-                conn_id,
-                ControlCode::ReadOnly,
-                "Persistence buffer is full; board is temporarily read-only.",
-            );
-            return;
-        }
-
-        if !self.apply_update(update) {
-            self.record_peer_strike(conn_id);
-            return;
-        }
-        self.enqueue_persist_update(Bytes::copy_from_slice(update_payload));
-        let fanout = encode_raw_yjs_frame(FrameType::Update, update_payload);
-        self.fanout_reliable_except(conn_id, &fanout, FrameType::Update);
+        self.apply_and_fanout_update(conn_id, sender_role, update_payload, None);
     }
 
     fn handle_update(
@@ -1014,6 +1008,16 @@ impl RoomActor {
         sender_role: Role,
         update_payload: &[u8],
         raw: &Bytes,
+    ) {
+        self.apply_and_fanout_update(conn_id, sender_role, update_payload, Some(raw));
+    }
+
+    fn apply_and_fanout_update(
+        &mut self,
+        conn_id: u32,
+        sender_role: Role,
+        update_payload: &[u8],
+        raw_update_frame: Option<&Bytes>,
     ) {
         if !can(sender_role, Action::EditContent) {
             metrics::record_viewer_write_dropped();
@@ -1024,6 +1028,15 @@ impl RoomActor {
             );
             return;
         }
+        if self.doc_limit_read_only {
+            metrics::record_doc_limit_rejection();
+            self.send_control_to_peer(
+                conn_id,
+                ControlCode::LimitReached,
+                "Board object limit reached; board is read-only.",
+            );
+            return;
+        }
         if self.is_persistence_buffer_full() {
             self.send_control_to_peer(
                 conn_id,
@@ -1032,6 +1045,17 @@ impl RoomActor {
             );
             return;
         }
+        if self.would_exceed_byte_cap(update_payload.len()) {
+            metrics::record_doc_limit_rejection();
+            self.send_control_to_peer(
+                conn_id,
+                ControlCode::LimitReached,
+                "Document size limit reached for this board's plan.",
+            );
+            self.remove_peer(conn_id, Some(CloseReason::TooLarge));
+            return;
+        }
+
         let Ok(update) = decode_yjs_update(update_payload) else {
             self.record_peer_strike(conn_id);
             return;
@@ -1040,8 +1064,54 @@ impl RoomActor {
             self.record_peer_strike(conn_id);
             return;
         }
-        self.enqueue_persist_update(raw.slice(1..));
-        self.fanout_reliable_except(conn_id, raw, FrameType::Update);
+
+        if let Some(raw) = raw_update_frame {
+            self.enqueue_persist_update(raw.slice(1..));
+            self.fanout_reliable_except(conn_id, raw, FrameType::Update);
+        } else {
+            self.enqueue_persist_update(Bytes::copy_from_slice(update_payload));
+            let fanout = encode_raw_yjs_frame(FrameType::Update, update_payload);
+            self.fanout_reliable_except(conn_id, &fanout, FrameType::Update);
+        }
+
+        if self.exceeds_object_cap() {
+            metrics::record_doc_limit_rejection();
+            self.doc_limit_read_only = true;
+            let limit_frame = Frame::Control(ControlMessage {
+                code: ControlCode::LimitReached,
+                detail: "Board object limit reached; board is now read-only.".to_owned(),
+            });
+            if let Ok(encoded) = limit_frame.encode(self.config.max_frame_bytes) {
+                let peer_ids: Vec<u32> = self.connections.keys().copied().collect();
+                for peer_id in peer_ids {
+                    self.send_reliable_to_peer(peer_id, encoded.clone(), FrameType::Control);
+                }
+            }
+            self.remove_peer(conn_id, Some(CloseReason::TooLarge));
+        }
+    }
+
+    fn exceeds_object_cap(&self) -> bool {
+        self.plan_limits
+            .as_ref()
+            .and_then(|limits| limits.max_objects_per_board)
+            .is_some_and(|max| self.object_count > max as usize)
+    }
+
+    fn would_exceed_byte_cap(&mut self, incoming_len: usize) -> bool {
+        let Some(max_doc_bytes) = self.plan_limits.as_ref().map(|l| l.max_doc_bytes) else {
+            return false;
+        };
+        if incoming_len > max_doc_bytes {
+            return true;
+        }
+        if self.estimated_doc_bytes.saturating_add(incoming_len) <= max_doc_bytes {
+            return false;
+        }
+        // Recompute exact encoded V2 document size before rejecting, in case deletes/GC shrank the doc.
+        let actual_doc_bytes = encode_doc_v2(&self.doc).len();
+        self.estimated_doc_bytes = actual_doc_bytes;
+        actual_doc_bytes.saturating_add(incoming_len) > max_doc_bytes
     }
 
     fn handle_presence_local(&mut self, conn_id: u32, sender_role: Role, presence: PresenceLocal) {
@@ -1095,10 +1165,10 @@ impl RoomActor {
     }
 
     fn enqueue_persist_update(&mut self, update_v1: Bytes) {
+        self.estimated_doc_bytes = self.estimated_doc_bytes.saturating_add(update_v1.len());
         if self.persistence.is_none() {
             return;
         }
-        self.estimated_doc_bytes = self.estimated_doc_bytes.saturating_add(update_v1.len());
         self.pending_bytes = self.pending_bytes.saturating_add(update_v1.len());
         self.pending_updates.push(update_v1);
 

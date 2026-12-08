@@ -423,7 +423,7 @@ test.describe("Web app shell smoke & accessibility", () => {
     expect(getErrors()).toEqual([]);
   });
 
-  test("signed-in dashboard, dialogs, /b/:id placeholder, and keyboard flow pass axe", async ({
+  test("signed-in dashboard, dialogs, /b/:id editor, and keyboard flow pass axe", async ({
     page,
   }) => {
     const getErrors = attachRuntimeErrorCollector(page);
@@ -474,13 +474,12 @@ test.describe("Web app shell smoke & accessibility", () => {
     await page.getByRole("button", { name: "Undo" }).click();
     await expect(page.getByText("Board restored.", { exact: true })).toBeVisible();
 
-    // /b/:id placeholder route + invalid UUID 404
+    // /b/:id canvas editor route + invalid UUID 404
     await page.getByRole("link", { name: "Open board: Architecture sketch" }).click();
     await expect(page).toHaveURL(`/b/${SAMPLE_BOARD_ID}`);
-    await expect(
-      page.getByRole("heading", { name: "Canvas editor arrives in Phase 07" }),
-    ).toBeVisible();
-    await assertNoA11yViolations(page, "board placeholder (dark)");
+    await expect(page.getByLabel("Interactive whiteboard canvas")).toBeVisible();
+    await expect(page.getByRole("toolbar", { name: "Drawing tools" })).toBeVisible();
+    await assertNoA11yViolations(page, "board editor (dark)");
 
     await page.goto("/b/not-a-valid-uuid");
     await expect(page.getByRole("heading", { name: "Page not found" })).toBeVisible();

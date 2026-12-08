@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Local-only Yjs board document schema (`lib/crdt`) with fractional z-indexing, strict Zod hostile-object validation, `int16` delta-quantized stroke packing, quadratic mid-point smoothing, and shared conformance fixtures in `fixtures/`.
+- DPR-aware Canvas2D renderer (`lib/render`) with `requestAnimationFrame` dirty-flag scheduling, `rbush` viewport culling, pan/zoom/pinch/Space-drag camera, dot grid, and theme-adaptive palette.
+- Drawing and selection tools (`features/editor`): select, pen (`getCoalescedEvents()`), rectangle, ellipse, line, arrow, inline text, sticky note, hand pan, marquee/shift multi-select, move/resize handles, duplicate, z-order, style inspector, local `Y.UndoManager`, `?` shortcuts dialog, `aria-live` announcements, and prop-driven view-only mode.
+
 ## [0.2.0] - 2026-12-08
 
 ### Added

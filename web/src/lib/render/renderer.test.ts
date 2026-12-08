@@ -134,6 +134,19 @@ describe("BoardRenderer", () => {
     // Out of 2000 objects, only ~6 rects/strokes are inside 800x600 (+ selection handles)
     expect(mock.drawCalls.rect).toBeLessThan(30);
     expect(mock.drawCalls.stroke).toBeLessThan(15);
+
+    // Verify 60 pan frames over 2,000 objects stay well under the 16.6 ms (60 fps) budget
+    let totalMs = 0;
+    for (let f = 0; f < 60; f += 1) {
+      const frameState: RenderSceneState = {
+        ...state,
+        camera: { x: f * 15, y: f * 10, zoom: 1 },
+      };
+      const frameRenderer = new BoardRenderer(canvas, () => frameState);
+      frameRenderer.resize(800, 600, 2);
+      totalMs += frameRenderer.renderNow();
+    }
+    expect(totalMs / 60).toBeLessThan(16);
   });
 
   it("adapts default ink color on dark vs light board canvas", () => {

@@ -402,6 +402,7 @@ export function BoardEditorPage({ readOnly, onControllerReady }: BoardEditorPage
       ref={containerRef}
       className="relative h-[calc(100vh-3.5rem)] w-full overflow-hidden bg-board-canvas select-none"
     >
+      <h1 className="sr-only">{EDITOR_CONTENT.canvasAriaLabel}</h1>
       <canvas
         ref={canvasRef}
         aria-label={EDITOR_CONTENT.canvasAriaLabel}

@@ -285,4 +285,123 @@ describe("BoardController tools & selection", () => {
 
     ctrl.dispose();
   });
+
+  it("prevents mousedown focus steal when placing text and cleans up empty text on canvas click", () => {
+    const canvas = createCanvas();
+    const ctrl = new BoardController(canvas, { authorId: "u1" });
+    ctrl.resize(1000, 800, 1);
+
+    // Place text -> enters edit mode; compatibility mousedown must be prevented.
+    useEditorStore.getState().setTool("text");
+    ctrl.handlePointerDown(pointerEvent("down", 200, 150));
+
+    const objectsAfterPlace = ctrl.getObjects();
+    expect(objectsAfterPlace).toHaveLength(1);
+    const textObj = objectsAfterPlace[0];
+    expect(textObj?.type).toBe("text");
+    if (!textObj) return;
+    expect(useEditorStore.getState().editingObjectId).toBe(textObj.id);
+    expect(useEditorStore.getState().tool).toBe("select");
+
+    const preventPlaceMouseDown = vi.fn();
+    ctrl.handleMouseDown({
+      button: 0,
+      preventDefault: preventPlaceMouseDown,
+    } as unknown as MouseEvent);
+    expect(preventPlaceMouseDown).toHaveBeenCalledTimes(1);
+
+    // Clicking canvas while text is whitespace-only finishes editing, deletes it, and allows focus transfer.
+    ctrl.updateTextContent(textObj.id, "   ");
+    ctrl.handlePointerDown(pointerEvent("down", 500, 500));
+    expect(useEditorStore.getState().editingObjectId).toBeNull();
+    expect(ctrl.getObjects()).toHaveLength(0);
+
+    const preventDismissMouseDown = vi.fn();
+    ctrl.handleMouseDown({
+      button: 0,
+      preventDefault: preventDismissMouseDown,
+    } as unknown as MouseEvent);
+    expect(preventDismissMouseDown).not.toHaveBeenCalled();
+
+    // Place text again, type content, finish, and verify duplicate commits active edits first.
+    useEditorStore.getState().setTool("text");
+    ctrl.handlePointerDown(pointerEvent("down", 220, 180));
+    const second = ctrl.getObjects()[0];
+    expect(second).toBeDefined();
+    if (!second) return;
+    ctrl.updateTextContent(second.id, "Saved note");
+    const dupIds = ctrl.duplicateSelection();
+    expect(dupIds).toHaveLength(1);
+    expect(useEditorStore.getState().editingObjectId).toBeNull();
+    const dup = ctrl.getObjectById(dupIds[0] ?? "");
+    expect(dup?.type).toBe("text");
+    if (dup?.type === "text") {
+      expect(dup.text).toBe("Saved note");
+    }
+
+    // Duplicate finishTextEditing call for an already-finished object is a safe no-op.
+    ctrl.finishTextEditing(second.id, "");
+    expect(ctrl.getObjectById(second.id)).not.toBeNull();
+
+    ctrl.dispose();
+  });
+
+  it("scales text fontSize proportionally when resizing via corner or vertical handles and preserves it on horizontal edge resize", () => {
+    const canvas = createCanvas();
+    const ctrl = new BoardController(canvas, { authorId: "u1" });
+    ctrl.resize(1000, 800, 1);
+
+    useEditorStore.getState().setTool("text");
+    ctrl.handlePointerDown(pointerEvent("down", 100, 100));
+    const textObj = ctrl.getObjects()[0];
+    expect(textObj?.type).toBe("text");
+    if (!textObj || textObj.type !== "text") return;
+    ctrl.finishTextEditing(textObj.id, "Scale me");
+    const fitted = ctrl.getObjectById(textObj.id);
+    expect(fitted?.type).toBe("text");
+    if (!fitted || fitted.type !== "text") return;
+    expect(fitted.fontSize).toBe(20);
+    expect(fitted.w).toBeLessThan(220);
+
+    // Enlarge from SE corner by 2x in both axes -> fontSize doubles to 40 and box stays fitted
+    const seX1 = fitted.x + fitted.w;
+    const seY1 = fitted.y + fitted.h;
+    ctrl.handlePointerDown(pointerEvent("down", seX1, seY1));
+    ctrl.handlePointerMove(pointerEvent("move", fitted.x + fitted.w * 2, fitted.y + fitted.h * 2));
+    ctrl.handlePointerUp(pointerEvent("up", fitted.x + fitted.w * 2, fitted.y + fitted.h * 2));
+    const enlarged = ctrl.getObjectById(textObj.id);
+    expect(enlarged?.type).toBe("text");
+    if (enlarged?.type === "text") {
+      expect(enlarged.w).toBe(fitted.w * 2);
+      expect(enlarged.h).toBe(fitted.h * 2);
+      expect(enlarged.fontSize).toBe(40);
+    }
+
+    // Shrink from SE corner back to 0.5x -> fontSize halves back to 20
+    const seX2 = fitted.x + fitted.w * 2;
+    const seY2 = fitted.y + fitted.h * 2;
+    ctrl.handlePointerDown(pointerEvent("down", seX2, seY2));
+    ctrl.handlePointerMove(pointerEvent("move", seX1, seY1));
+    ctrl.handlePointerUp(pointerEvent("up", seX1, seY1));
+    const shrunk = ctrl.getObjectById(textObj.id);
+    if (shrunk?.type === "text") {
+      expect(shrunk.fontSize).toBe(20);
+      expect(shrunk.w).toBe(fitted.w);
+      expect(shrunk.h).toBe(fitted.h);
+    }
+
+    // Horizontal edge handle (E) adjusts wrap width without changing fontSize
+    ctrl.handlePointerDown(pointerEvent("down", fitted.x + fitted.w, fitted.y + fitted.h / 2));
+    ctrl.handlePointerMove(
+      pointerEvent("move", fitted.x + fitted.w + 100, fitted.y + fitted.h / 2),
+    );
+    ctrl.handlePointerUp(pointerEvent("up", fitted.x + fitted.w + 100, fitted.y + fitted.h / 2));
+    const widened = ctrl.getObjectById(textObj.id);
+    if (widened?.type === "text") {
+      expect(widened.w).toBe(fitted.w + 100);
+      expect(widened.fontSize).toBe(20);
+    }
+
+    ctrl.dispose();
+  });
 });

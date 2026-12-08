@@ -2,7 +2,11 @@ import { useEffect, useRef, useState } from "react";
 import type { StickyObject, TextObject } from "../../lib/crdt";
 import { EDITOR_CONTENT } from "../../lib/content/strings";
 import { worldToScreen, type Camera } from "../../lib/geometry";
-import { resolveCanvasDisplayColor, resolveCanvasThemeColors } from "../../lib/render";
+import {
+  measureTextBox,
+  resolveCanvasDisplayColor,
+  resolveCanvasThemeColors,
+} from "../../lib/render";
 
 export interface TextOverlayProps {
   readonly object: TextObject | StickyObject;
@@ -24,8 +28,6 @@ export function TextOverlay({ object, camera, onChange, onFinish }: TextOverlayP
   }, [object.id]);
 
   const screenPos = worldToScreen(camera, object.x, object.y);
-  const widthPx = Math.max(80, object.w * camera.zoom);
-  const heightPx = Math.max(32, object.h * camera.zoom);
   const theme = resolveCanvasThemeColors(
     typeof document !== "undefined" ? document.documentElement : null,
   );
@@ -34,10 +36,24 @@ export function TextOverlay({ object, camera, onChange, onFinish }: TextOverlayP
   const fontSizePx = (isSticky ? 15 : object.fontSize) * camera.zoom;
   const paddingPx = isSticky ? 12 * camera.zoom : 0;
   const textColor = isSticky ? theme.stickyInk : resolveCanvasDisplayColor(object.color, theme);
+  const textBox = isSticky
+    ? null
+    : measureTextBox(
+        draftText.length > 0 ? draftText : EDITOR_CONTENT.textPlaceholder,
+        object.fontSize,
+        theme.fontSans,
+      );
+  const widthPx = isSticky
+    ? Math.max(80, object.w * camera.zoom)
+    : Math.max(40, (textBox?.w ?? object.w) * camera.zoom);
+  const heightPx = isSticky
+    ? Math.max(32, object.h * camera.zoom)
+    : Math.max(Math.ceil(fontSizePx * 1.3), (textBox?.h ?? object.h) * camera.zoom);
 
   return (
     <textarea
       ref={textareaRef}
+      rows={1}
       aria-label={EDITOR_CONTENT.textInputLabel}
       placeholder={EDITOR_CONTENT.textPlaceholder}
       value={draftText}
@@ -60,7 +76,9 @@ export function TextOverlay({ object, camera, onChange, onFinish }: TextOverlayP
         left: `${String(screenPos.x)}px`,
         top: `${String(screenPos.y)}px`,
         width: `${String(widthPx)}px`,
-        minHeight: `${String(heightPx)}px`,
+        ...(isSticky
+          ? { minHeight: `${String(heightPx)}px` }
+          : { height: `${String(heightPx)}px` }),
         fontSize: `${String(fontSizePx)}px`,
         lineHeight: isSticky ? "1.4" : "1.3",
         padding: `${String(paddingPx)}px`,
@@ -68,7 +86,7 @@ export function TextOverlay({ object, camera, onChange, onFinish }: TextOverlayP
         backgroundColor: isSticky ? object.color : "transparent",
       }}
       className={`absolute z-20 resize-none rounded-md border border-accent font-sans outline-none ${
-        isSticky ? "shadow-[var(--menu-shadow)]" : ""
+        isSticky ? "shadow-[var(--menu-shadow)]" : "overflow-hidden"
       }`}
     />
   );

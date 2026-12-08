@@ -117,6 +117,54 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     }
   });
 
+  it("places text without losing focus on mousedown and preserves edit mode across style changes", () => {
+    const ctrlRef: { current: BoardController | null } = { current: null };
+    renderEditor({
+      onControllerReady: (c) => {
+        ctrlRef.current = c;
+      },
+    });
+
+    fireEvent.keyDown(window, { key: "t" });
+    const canvas = screen.getByLabelText(EDITOR_CONTENT.canvasAriaLabel);
+    fireEvent.pointerDown(canvas, { clientX: 280, clientY: 220, button: 0, pointerId: 1 });
+
+    // Real browsers dispatch mousedown right after pointerdown; it must be prevented while editing.
+    const mouseDownEvt = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+    });
+    const notPrevented = canvas.dispatchEvent(mouseDownEvt);
+    expect(notPrevented).toBe(false);
+
+    const input = screen.getByLabelText(EDITOR_CONTENT.textInputLabel);
+    expect(input).toBeInTheDocument();
+
+    // Changing font size in StyleInspector while empty must not blur/delete the text box.
+    const sizeBtn = screen.getByRole("button", { name: "28" });
+    const inspectorMouseDown = new MouseEvent("mousedown", {
+      bubbles: true,
+      cancelable: true,
+      button: 0,
+    });
+    expect(sizeBtn.dispatchEvent(inspectorMouseDown)).toBe(false);
+    fireEvent.click(sizeBtn);
+    expect(screen.getByLabelText(EDITOR_CONTENT.textInputLabel)).toBeInTheDocument();
+
+    fireEvent.change(input, { target: { value: "Hello Inkroom" } });
+    fireEvent.pointerDown(canvas, { clientX: 600, clientY: 500, button: 0, pointerId: 1 });
+
+    expect(screen.queryByLabelText(EDITOR_CONTENT.textInputLabel)).not.toBeInTheDocument();
+    expect(ctrlRef.current?.getObjects()).toHaveLength(1);
+    const created = ctrlRef.current?.getObjects()[0];
+    expect(created?.type).toBe("text");
+    if (created?.type === "text") {
+      expect(created.text).toBe("Hello Inkroom");
+      expect(created.fontSize).toBe(28);
+    }
+  });
+
   it("renders ConnectionStatusChip for all statuses and connects BoardEditorPage with batched sync + undo isolation", async () => {
     const { container, rerender } = render(<ConnectionStatusChip status="syncing" />);
     expect(screen.getByText(EDITOR_CONTENT.statusChip.syncing)).toBeInTheDocument();

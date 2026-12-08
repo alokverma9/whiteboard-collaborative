@@ -33,6 +33,7 @@ export function StyleInspector({
 }: StyleInspectorProps) {
   const tool = useEditorStore((s) => s.tool);
   const readOnly = useEditorStore((s) => s.readOnly);
+  const isEditingText = useEditorStore((s) => s.editingObjectId !== null);
   const strokeColor = useEditorStore((s) => s.strokeColor);
   const fillColor = useEditorStore((s) => s.fillColor);
   const stickyColor = useEditorStore((s) => s.stickyColor);
@@ -84,6 +85,11 @@ export function StyleInspector({
   return (
     <aside
       aria-label={EDITOR_CONTENT.inspectorAriaLabel}
+      onMouseDown={(e) => {
+        if (isEditingText) {
+          e.preventDefault();
+        }
+      }}
       className="pointer-events-auto flex w-56 flex-col gap-3 rounded-lg border border-hairline bg-surface-1 p-3 shadow-[var(--menu-shadow)]"
     >
       {showObjectColor && (

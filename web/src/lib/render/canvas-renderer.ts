@@ -17,6 +17,7 @@ import {
   type CanvasThemeColors,
 } from "./palette";
 import { StrokePointCache, drawSmoothedStroke } from "./stroke";
+import { wrapLines } from "./text-metrics";
 
 export const DOT_GRID_SPACING = 24;
 export const MAX_DRAWN_OBJECTS_PER_FRAME = 2_500;
@@ -85,47 +86,6 @@ export interface RenderSceneState {
   readonly maxDrawnObjectsPerFrame?: number;
   readonly maxFrameDrawMs?: number;
   readonly showGrid: boolean;
-}
-
-function wrapLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
-  const safeMax = Math.max(24, maxWidth);
-  const paragraphs = text.split("\n");
-  const lines: string[] = [];
-
-  for (const para of paragraphs) {
-    if (para.length === 0) {
-      lines.push("");
-      continue;
-    }
-    const words = para.split(" ");
-    let current = "";
-    for (const word of words) {
-      const candidate = current.length === 0 ? word : `${current} ${word}`;
-      if (ctx.measureText(candidate).width <= safeMax) {
-        current = candidate;
-      } else {
-        if (current.length > 0) {
-          lines.push(current);
-          current = word;
-        } else {
-          // Break single very long word by characters
-          let slice = "";
-          for (const ch of word) {
-            if (ctx.measureText(slice + ch).width > safeMax && slice.length > 0) {
-              lines.push(slice);
-              slice = ch;
-            } else {
-              slice += ch;
-            }
-          }
-          current = slice;
-        }
-      }
-    }
-    lines.push(current);
-  }
-
-  return lines;
 }
 
 function drawArrowhead(
@@ -254,7 +214,7 @@ function drawObject(
       ctx.font = `400 ${String(obj.fontSize)}px ${theme.fontSans}`;
       ctx.textBaseline = "top";
       const lineHeight = obj.fontSize * 1.3;
-      const lines = wrapLines(ctx, obj.text, Math.max(40, obj.w));
+      const lines = wrapLines(ctx, obj.text, Math.max(24, obj.w), obj.fontSize);
       for (let i = 0; i < lines.length; i += 1) {
         const line = lines[i];
         if (line !== undefined && line.length > 0) {
@@ -289,7 +249,7 @@ function drawObject(
         ctx.fillStyle = theme.stickyInk;
         ctx.font = `400 ${String(fontSize)}px ${theme.fontSans}`;
         ctx.textBaseline = "top";
-        const lines = wrapLines(ctx, obj.text, Math.max(24, obj.w - pad * 2));
+        const lines = wrapLines(ctx, obj.text, Math.max(24, obj.w - pad * 2), fontSize);
         for (let i = 0; i < lines.length; i += 1) {
           const line = lines[i];
           if (line !== undefined && line.length > 0) {
@@ -510,7 +470,7 @@ export class BoardRenderer {
     let drawnCount = 0;
 
     for (const obj of state.objects) {
-      if (state.selectedIds.has(obj.id)) {
+      if (state.selectedIds.has(obj.id) && state.editingObjectId !== obj.id) {
         selectedObjects.push(obj);
       }
       if (!visibleIds.has(obj.id)) {

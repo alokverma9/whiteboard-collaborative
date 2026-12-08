@@ -300,4 +300,68 @@ test.describe("Board canvas editor (Phase 07)", () => {
     expect(apiRequests.length).toBeGreaterThan(0);
     expect(errors).toEqual([]);
   });
+
+  test("places and edits text and sticky notes without losing focus on click", async ({ page }) => {
+    const errors: string[] = [];
+    page.on("pageerror", (err) => errors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") errors.push(msg.text());
+    });
+
+    await setupEditorSession(page);
+    await page.goto(`/b/${SAMPLE_BOARD_ID}`);
+
+    const canvas = page.getByLabel("Interactive whiteboard canvas");
+    await expect(canvas).toBeVisible();
+    const box = await canvas.boundingBox();
+    expect(box).not.toBeNull();
+    if (box === null) return;
+
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    const emptyHint = page.getByText("Pick a tool and start drawing. Press ? for shortcuts.");
+    const textInput = page.getByLabel("Edit canvas text");
+
+    // 1. Place Text via toolbar button and canvas click
+    await page.getByRole("button", { name: "Text (T)" }).click();
+    await page.mouse.click(cx - 100, cy - 60);
+
+    await expect(textInput).toBeVisible();
+    await expect(textInput).toBeFocused();
+    await expect(emptyHint).toBeHidden();
+
+    // Changing font size in StyleInspector while editing must keep textarea focused
+    await page.getByRole("button", { name: "28" }).click();
+    await expect(textInput).toBeVisible();
+    await expect(textInput).toBeFocused();
+
+    await page.keyboard.type("Hello Inkroom");
+    await page.mouse.click(cx + 200, cy + 160);
+    await expect(textInput).toBeHidden();
+    await expect(emptyHint).toBeHidden();
+
+    // Double-click saved text to re-edit
+    await page.mouse.dblclick(cx - 40, cy - 45);
+    await expect(textInput).toBeVisible();
+    await expect(textInput).toBeFocused();
+    await expect(textInput).toHaveValue("Hello Inkroom");
+    await page.keyboard.type("!");
+    await page.keyboard.press("Escape");
+    await expect(textInput).toBeHidden();
+
+    // 2. Place Sticky note via shortcut and canvas click
+    await page.keyboard.press("n");
+    await page.mouse.click(cx + 80, cy + 20);
+    await expect(textInput).toBeVisible();
+    await expect(textInput).toBeFocused();
+    await page.keyboard.type("Sticky task");
+    await page.keyboard.press("Escape");
+    await expect(textInput).toBeHidden();
+
+    await page.mouse.dblclick(cx + 80, cy + 20);
+    await expect(textInput).toBeVisible();
+    await expect(textInput).toHaveValue("Sticky task");
+
+    expect(errors).toEqual([]);
+  });
 });

@@ -40,6 +40,8 @@ import {
 import {
   BoardRenderer,
   MAX_REMOTE_LIVE_STROKES_PER_FRAME,
+  measureTextBox,
+  resolveCanvasThemeColors,
   type EphemeralDraft,
   type RemoteLiveStrokeDraft,
   type RemoteSelectionOverlay,
@@ -69,6 +71,8 @@ import { findTopObjectAtPoint } from "./hit-testing";
 const DUPLICATE_OFFSET = 24;
 const DEFAULT_TEXT_WIDTH = 220;
 const DEFAULT_TEXT_HEIGHT = 36;
+const MIN_TEXT_FONT_SIZE = 8;
+const MAX_TEXT_FONT_SIZE = 128;
 const DEFAULT_STICKY_WIDTH = 180;
 const DEFAULT_STICKY_HEIGHT = 160;
 const MIN_DRAG_PX = 4;
@@ -78,6 +82,10 @@ const LIVE_STROKE_END_GRACE_MS = 400;
 const LIVE_STROKE_STALE_MS = 10_000;
 const MAX_I16_STEP = 32_767;
 const MIN_I16_STEP = -32_768;
+
+interface TransformOverride extends Rect {
+  readonly fontSize?: number;
+}
 
 interface PenLiveStreamState {
   readonly strokeId: number;
@@ -148,6 +156,7 @@ type ActiveGesture =
       readonly startWorld: Point;
       readonly initialSelectionRect: Rect;
       readonly initialBoxes: Map<string, Rect>;
+      readonly initialFontSizes: Map<string, number>;
       resized: boolean;
     }
   | {
@@ -284,7 +293,7 @@ export class BoardController {
   private objects: readonly BoardObject[] = [];
   private objectHashMap = new Map<number, BoardObject>();
   private knownObjectIds = new Set<string>();
-  private readonly transformOverrides = new Map<string, Rect>();
+  private readonly transformOverrides = new Map<string, TransformOverride>();
   private readonly remoteLiveStrokes = new Map<number, RemoteLiveStrokeEntry>();
   private readonly presenceManager = new PresenceManager();
   private readonly activePointers = new Map<number, Point>();
@@ -558,8 +567,12 @@ export class BoardController {
   }
 
   duplicateSelection(): string[] {
+    if (useEditorStore.getState().readOnly) {
+      return [];
+    }
+    this.finishActiveTextEditing();
     const state = useEditorStore.getState();
-    if (state.readOnly || state.selectedIds.size === 0) {
+    if (state.selectedIds.size === 0) {
       return [];
     }
     const selected = this.objects.filter((obj) => state.selectedIds.has(obj.id));
@@ -686,11 +699,13 @@ export class BoardController {
       return;
     }
     this.undoManager.stopCapturing();
+    const fontSans = this.getTextFontSans();
     this.doc.transact(() => {
       for (const obj of this.objects) {
         if (!state.selectedIds.has(obj.id)) continue;
         if (obj.type === "text") {
-          updateObject(this.doc, obj.id, { fontSize }, LOCAL_ORIGIN);
+          const box = measureTextBox(obj.text, fontSize, fontSans);
+          updateObject(this.doc, obj.id, { fontSize, w: box.w, h: box.h }, LOCAL_ORIGIN);
         }
       }
     }, LOCAL_ORIGIN);
@@ -703,6 +718,9 @@ export class BoardController {
 
   finishTextEditing(id: string, finalText: string): void {
     const state = useEditorStore.getState();
+    if (state.editingObjectId !== id) {
+      return;
+    }
     state.setEditingObjectId(null);
     if (state.readOnly) return;
 
@@ -716,7 +734,33 @@ export class BoardController {
       return;
     }
 
+    if (existing.type === "text") {
+      const box = measureTextBox(finalText, existing.fontSize, this.getTextFontSans());
+      updateObject(this.doc, id, { text: finalText, w: box.w, h: box.h }, LOCAL_ORIGIN);
+      return;
+    }
+
     updateObject(this.doc, id, { text: finalText }, LOCAL_ORIGIN);
+  }
+
+  finishActiveTextEditing(): void {
+    const editingId = useEditorStore.getState().editingObjectId;
+    if (editingId === null) return;
+    const existing = this.getObjectById(editingId);
+    const currentText =
+      existing !== null && (existing.type === "text" || existing.type === "sticky")
+        ? existing.text
+        : "";
+    this.finishTextEditing(editingId, currentText);
+  }
+
+  handleMouseDown(e: MouseEvent): void {
+    if (this.disposed) return;
+    // Prevent browser mousedown focus transfer to <canvas tabIndex={0}> from
+    // blurring a TextOverlay <textarea> opened during pointerdown.
+    if (e.button === 0 && useEditorStore.getState().editingObjectId !== null) {
+      e.preventDefault();
+    }
   }
 
   handlePointerDown(e: PointerEvent): void {
@@ -750,10 +794,10 @@ export class BoardController {
       return;
     }
 
-    const state = useEditorStore.getState();
-    if (state.editingObjectId !== null) {
-      state.setEditingObjectId(null);
+    if (useEditorStore.getState().editingObjectId !== null) {
+      this.finishActiveTextEditing();
     }
+    const state = useEditorStore.getState();
 
     if (state.spacePanActive || state.tool === "hand") {
       this.gesture = { kind: "pan", pointerId: e.pointerId, lastScreen: screen };
@@ -955,13 +999,86 @@ export class BoardController {
         const nextSel = applyResizeToRect(initSel, gesture.handle, dx, dy);
         const scaleX = initSel.w > 0 ? nextSel.w / initSel.w : 1;
         const scaleY = initSel.h > 0 ? nextSel.h / initSel.h : 1;
+        const fontScale =
+          gesture.handle === "e" || gesture.handle === "w"
+            ? 1
+            : gesture.handle === "n" || gesture.handle === "s"
+              ? scaleY
+              : Math.sqrt(scaleX * scaleY);
+
+        if (gesture.initialBoxes.size === 1) {
+          const singleEntry = gesture.initialBoxes.entries().next().value;
+          if (singleEntry !== undefined) {
+            const [singleId, initBox] = singleEntry;
+            const initFontSize = gesture.initialFontSizes.get(singleId);
+            if (initFontSize !== undefined) {
+              if (gesture.handle === "e" || gesture.handle === "w") {
+                const obj = this.getObjectById(singleId);
+                const text = obj?.type === "text" ? obj.text : "";
+                const wrapped = measureTextBox(
+                  text,
+                  initFontSize,
+                  this.getTextFontSans(),
+                  nextSel.w,
+                );
+                this.transformOverrides.set(singleId, {
+                  x: nextSel.x,
+                  y: initBox.y,
+                  w: nextSel.w,
+                  h: wrapped.h,
+                  fontSize: initFontSize,
+                });
+              } else {
+                const scaledFontSize = Math.round(
+                  Math.max(
+                    MIN_TEXT_FONT_SIZE,
+                    Math.min(MAX_TEXT_FONT_SIZE, initFontSize * fontScale),
+                  ),
+                );
+                const actualScale = initFontSize > 0 ? scaledFontSize / initFontSize : 1;
+                const nextW = Math.max(4, initBox.w * actualScale);
+                const nextH = Math.max(4, initBox.h * actualScale);
+                const nextX = gesture.handle.includes("w")
+                  ? initBox.x + initBox.w - nextW
+                  : gesture.handle.includes("e")
+                    ? initBox.x
+                    : initBox.x + (initBox.w - nextW) / 2;
+                const nextY = gesture.handle.includes("n")
+                  ? initBox.y + initBox.h - nextH
+                  : gesture.handle.includes("s")
+                    ? initBox.y
+                    : initBox.y;
+                this.transformOverrides.set(singleId, {
+                  x: nextX,
+                  y: nextY,
+                  w: nextW,
+                  h: nextH,
+                  fontSize: scaledFontSize,
+                });
+              }
+              this.renderer.markDirty();
+              return;
+            }
+          }
+        }
 
         gesture.initialBoxes.forEach((box, id) => {
+          const initFontSize = gesture.initialFontSizes.get(id);
+          const scaledFontSize =
+            initFontSize !== undefined
+              ? Math.round(
+                  Math.max(
+                    MIN_TEXT_FONT_SIZE,
+                    Math.min(MAX_TEXT_FONT_SIZE, initFontSize * fontScale),
+                  ),
+                )
+              : undefined;
           this.transformOverrides.set(id, {
             x: nextSel.x + (box.x - initSel.x) * scaleX,
             y: nextSel.y + (box.y - initSel.y) * scaleY,
             w: Math.max(4, box.w * scaleX),
             h: Math.max(4, box.h * scaleY),
+            ...(scaledFontSize !== undefined ? { fontSize: scaledFontSize } : {}),
           });
         });
         this.renderer.markDirty();
@@ -1103,8 +1220,12 @@ export class BoardController {
         const handle = hitTestResizeHandle(selRect, worldPt, 8 / state.camera.zoom);
         if (handle !== null) {
           const initialBoxes = new Map<string, Rect>();
+          const initialFontSizes = new Map<string, number>();
           for (const obj of selectedObjects) {
             initialBoxes.set(obj.id, { x: obj.x, y: obj.y, w: obj.w, h: obj.h });
+            if (obj.type === "text") {
+              initialFontSizes.set(obj.id, obj.fontSize);
+            }
           }
           this.gesture = {
             kind: "resize",
@@ -1113,6 +1234,7 @@ export class BoardController {
             startWorld: worldPt,
             initialSelectionRect: selRect,
             initialBoxes,
+            initialFontSizes,
             resized: false,
           };
           return;
@@ -1330,6 +1452,7 @@ export class BoardController {
           y: rect.y,
           w: rect.w,
           h: rect.h,
+          ...(rect.fontSize !== undefined ? { fontSize: rect.fontSize } : {}),
         };
         updateObject(this.doc, id, patch, LOCAL_ORIGIN);
       });
@@ -1606,6 +1729,10 @@ export class BoardController {
       },
       Math.max(16, delayMs),
     );
+  }
+
+  private getTextFontSans(): string {
+    return resolveCanvasThemeColors(this.canvas).fontSans;
   }
 
   private getLocalScreenPoint(e: { clientX: number; clientY: number }): Point {

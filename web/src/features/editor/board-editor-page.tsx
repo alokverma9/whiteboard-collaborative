@@ -188,6 +188,9 @@ export function BoardEditorPage({
     const onPointerDown = (e: PointerEvent) => {
       controller.handlePointerDown(e);
     };
+    const onMouseDown = (e: MouseEvent) => {
+      controller.handleMouseDown(e);
+    };
     const onPointerMove = (e: PointerEvent) => {
       controller.handlePointerMove(e);
     };
@@ -202,6 +205,7 @@ export function BoardEditorPage({
     };
 
     canvas.addEventListener("pointerdown", onPointerDown);
+    canvas.addEventListener("mousedown", onMouseDown);
     canvas.addEventListener("pointermove", onPointerMove);
     canvas.addEventListener("pointerup", onPointerUp);
     canvas.addEventListener("pointercancel", onPointerUp);
@@ -376,6 +380,7 @@ export function BoardEditorPage({
       setLocalPresenceUser(null);
       unsubscribeStore();
       canvas.removeEventListener("pointerdown", onPointerDown);
+      canvas.removeEventListener("mousedown", onMouseDown);
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerup", onPointerUp);
       canvas.removeEventListener("pointercancel", onPointerUp);
@@ -430,7 +435,7 @@ export function BoardEditorPage({
 
       if (e.key === "Escape") {
         e.preventDefault();
-        store.setEditingObjectId(null);
+        controller.finishActiveTextEditing();
         store.clearSelection();
         store.setTool("select");
         controller.markDirty();
@@ -660,6 +665,7 @@ export function BoardEditorPage({
 
       {editingObject !== null && (
         <TextOverlay
+          key={editingObject.id}
           object={editingObject}
           camera={camera}
           onChange={(objId, text) => {

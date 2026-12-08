@@ -21,3 +21,4 @@ export {
   type PaletteSwatch,
 } from "./palette";
 export { StrokePointCache, drawSmoothedStroke } from "./stroke";
+export { measureTextBox, wrapLines } from "./text-metrics";

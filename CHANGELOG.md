@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Live ACL enforcement via `RoomCommand::MemberChanged` and `RoomRegistry::member_changed` in `inkroom-realtime`, wired into `PUT /boards/{id}/members/{userId}`, `DELETE /boards/{id}/members/{userId}`, and `POST /share-links/redeem` in `inkroom-server`, plus role re-verification during WebSocket upgrade (`P11-01`).
+- Live downgrade (`editor` → `viewer`) emitting `0x20 CONTROL role_changed` and dropping subsequent writes (`ws_viewer_writes_dropped_total` + `CONTROL read_only`), and immediate socket revocation closing with `4403` within 2 s (`P11-01`, `P11-03`, `S-19`).
+- Sharing UI (`features/sharing`): `ShareDialog` (member list, role selector with optimistic rollback, confirmation dialog for member removal, one-time share-link creation with expiry and max-uses, and link revocation) and `/s/:token` `ShareRedeemPage` with React StrictMode-safe deduplication (`P11-02`).
+- Live ACL and view-only editor UX in `BoardEditorPage` and `BoardController` (mutating gesture cancellation on downgrade, view-only toolbar switch, revoked access error banner/toast, and keyboard shortcut gating) (`P11-03`).
+- Rust integration tests and Playwright E2E coverage for Scenarios 5–6 (viewer write blocking + server metric counting, live role downgrade, live `4403` revocation within 2 s, one-time token display, expiry, revocation, and max-uses enforcement) (`P11-04`).
+
 ## [0.5.0] - 2026-12-08
 
 ### Added

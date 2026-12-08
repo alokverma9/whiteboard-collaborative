@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-09
+
+### Added
+
+- Per-user collaborative undo/redo (`Y.UndoManager` scoped to `objects`, tracking `LOCAL_ORIGIN` only with `captureTimeout: 400`) grouping stroke commits and move/resize drags into single steps (`P13-01`).
+- Undo/redo edge-case hardening: `stack-cleared` listener, `stopCapturing()` boundaries around text/sticky creation, double-click edit entry, and `finishTextEditing`, safe no-op undo after remote object deletion, and automatic redo stack clearing on new local edits (`P13-02`).
+- Toolbar Undo/Redo buttons with disabled states, `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`, and `Ctrl/Cmd+Y` keyboard shortcuts, and view-only omission for viewers (`P13-03`).
+- Unit tests (`canvas-controller.test.ts`, `board-editor-page.test.tsx`) and Playwright E2E Scenario 4 (`collaboration.spec.ts`) verifying per-user undo isolation and redo convergence (`P13-04`).
+
 ## [0.7.0] - 2026-12-08
 
 ### Added

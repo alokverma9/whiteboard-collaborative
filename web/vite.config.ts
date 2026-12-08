@@ -67,6 +67,7 @@ function cspMetaBuildPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [react(), tailwindcss(), cspMetaBuildPlugin()],
+  assetsInclude: ["**/*.bin"],
   server: {
     headers: buildSecurityHeaders(true),
   },

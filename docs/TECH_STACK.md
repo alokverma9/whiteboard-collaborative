@@ -80,6 +80,6 @@ for ticket auth and extra message types), `localStorage` for tokens, any CDN-loa
 | realtime (P06) | `yrs 0.28.2`, `futures-util 0.3.34`, `tokio-tungstenite 0.29.0` (dev), `libfuzzer-sys 0.4.13` (fuzz) | 2026-12-08 |
 | auth / cache (P03) | `jsonwebtoken 9.3.1`, `moka 0.12.16`, `reqwest 0.12.28` (`rustls`), `wiremock 0.6.5` (dev) | 2026-12-08 |
 | boards / share links (P04) | `governor 0.10.4`, `sha2 0.11.3`, `rand 0.10.4`, `subtle 2.6.1`, `unicode-normalization 0.1.26`, `proptest 1.12.0` (dev) | 2026-12-08 |
-| react / vite / yjs | `react 19.3.1` / `vite 8.4.1` / _yjs pending in P07_ (`typescript 6.0.3`, `tailwindcss 4.3.5`, `vitest 5.1.2`) | 2026-12-08 |
+| react / vite / yjs | `react 19.3.1` / `vite 8.4.1` / `yjs 13.6.33` (`zustand 5.1.0`, `rbush 4.0.1`, `typescript 6.0.3`, `tailwindcss 4.3.5`, `vitest 5.1.2`) | 2026-12-08 |
 | web shell (P05) | `@clerk/react 6.20.1`, `react-router 7.18.7`, `@tanstack/react-query 5.108.6`, `radix-ui 1.8.3`, `lucide-react 1.88.0`, `zod 4.6.7`, `@playwright/test 1.65.2`, `axe-core 4.14.1` | 2026-12-08 |
 | postgres image | `postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73` | 2026-12-08 |

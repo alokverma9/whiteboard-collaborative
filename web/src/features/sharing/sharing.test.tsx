@@ -67,6 +67,10 @@ function makeApi(overrides: Partial<ApiClient> = {}): ApiClient {
     revokeShareLink: () => Promise.resolve(undefined),
     redeemShareLink: () => Promise.resolve({ ...SAMPLE_BOARD, myRole: "editor" }),
     createWsTicket: () => Promise.reject(new Error("unused")),
+    listVersions: () => Promise.resolve([]),
+    createVersion: () => Promise.reject(new Error("unused")),
+    getVersionSnapshot: () => Promise.reject(new Error("unused")),
+    restoreVersion: () => Promise.reject(new Error("unused")),
     ...overrides,
   };
 }

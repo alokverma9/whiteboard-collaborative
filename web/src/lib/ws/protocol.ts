@@ -34,6 +34,7 @@ export const ControlCodeSchema = z.enum([
   "read_only",
   "limit_reached",
   "role_changed",
+  "version_restored",
   "server_restarting",
 ]);
 export type ControlCode = z.infer<typeof ControlCodeSchema>;

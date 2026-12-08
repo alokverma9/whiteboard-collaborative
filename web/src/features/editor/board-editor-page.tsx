@@ -1,15 +1,17 @@
+import { QueryClientContext } from "@tanstack/react-query";
 import {
   AlertTriangle,
   Download,
   Eye,
   Grid3x3,
   HelpCircle,
+  History,
   Minus,
   Plus,
   Share2,
   WifiOff,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router";
 import * as Y from "yjs";
 import { z } from "zod";
@@ -21,13 +23,21 @@ import { useOptionalToast } from "../../components/ui/toast-context";
 import { Tooltip } from "../../components/ui/tooltip";
 import { useOptionalApi } from "../../lib/api/api-context";
 import { ApiError } from "../../lib/api/client";
-import type { Board } from "../../lib/api/types";
+import { describeApiError } from "../../lib/api/error-messages";
+import type { Board, BoardVersion } from "../../lib/api/types";
 import { useAuthSession } from "../../lib/auth/auth-context";
-import { EDITOR_CONTENT, ERROR_CONTENT, SHARE_CONTENT } from "../../lib/content/strings";
+import {
+  EDITOR_CONTENT,
+  ERROR_CONTENT,
+  SHARE_CONTENT,
+  VERSION_HISTORY_CONTENT,
+} from "../../lib/content/strings";
 import {
   buildLocalBoardSnapshot,
+  createBoardDoc,
   downloadLocalBoardSnapshot,
   openBoardOfflinePersistence,
+  readAllObjects,
   type BoardObject,
   type StickyObject,
   type TextObject,
@@ -36,6 +46,8 @@ import {
 import { BoardWsProvider, type ConnectionStatus, type WebSocketLike } from "../../lib/ws";
 import { PresenceSendThrottler, presenceColorForUser, type RemotePeerInfo } from "../presence";
 import { ShareDialog } from "../sharing/share-dialog";
+import { VersionHistoryPanel } from "../versions/version-history-panel";
+import { resolveVersionDisplayLabel } from "../versions/version-label";
 import { BoardController } from "./canvas-controller";
 import { ConnectionStatusChip } from "./connection-status-chip";
 import { useEditorStore, type ToolId } from "./editor-store";
@@ -87,6 +99,7 @@ export function BoardEditorPage({
   const parsedId = BoardIdParamSchema.safeParse(id);
   const { userId, displayName, avatarUrl } = useAuthSession();
   const apiClient = useOptionalApi();
+  const queryClient = useContext(QueryClientContext);
   const toast = useOptionalToast();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -106,6 +119,12 @@ export function BoardEditorPage({
   const [accessRevoked, setAccessRevoked] = useState(false);
   const [boardMeta, setBoardMeta] = useState<Board | null>(null);
   const [shareOpen, setShareOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [previewVersion, setPreviewVersion] = useState<{
+    readonly id: string;
+    readonly label: string;
+  } | null>(null);
+  const [hasVersionHistory, setHasVersionHistory] = useState(true);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus | null>(null);
   const [remoteCollaborators, setRemoteCollaborators] = useState<readonly RemotePeerInfo[]>([]);
   const [localPresenceUser, setLocalPresenceUser] = useState<{
@@ -116,7 +135,8 @@ export function BoardEditorPage({
   const [fatalBoardError, setFatalBoardError] = useState<unknown>(null);
   const [docCapExceeded, setDocCapExceeded] = useState(false);
 
-  const effectiveReadOnly = readOnly ?? (serverReadOnly || localReadOnlyPreview);
+  const effectiveReadOnly =
+    readOnly ?? (serverReadOnly || localReadOnlyPreview || previewVersion !== null);
 
   const tool = useEditorStore((s) => s.tool);
   const camera = useEditorStore((s) => s.camera);
@@ -405,6 +425,11 @@ export function BoardEditorPage({
             toastRef.current?.pushToast({ title: EDITOR_CONTENT.viewOnlyBanner });
           } else if (msg.code === "role_changed") {
             void syncBoardRole(true);
+          } else if (msg.code === "version_restored") {
+            controllerRef.current?.setPreviewObjects(null);
+            setPreviewVersion(null);
+            toastRef.current?.pushToast({ title: msg.detail });
+            void queryClient?.invalidateQueries({ queryKey: ["boards", boardId, "versions"] });
           } else if (msg.code === "limit_reached") {
             useEditorStore.getState().announce(EDITOR_CONTENT.announcements.limitReached);
             toastRef.current?.pushToast({
@@ -420,6 +445,9 @@ export function BoardEditorPage({
             setServerReadOnly(true);
             setAccessRevoked(true);
             setShareOpen(false);
+            setHistoryOpen(false);
+            controllerRef.current?.setPreviewObjects(null);
+            setPreviewVersion(null);
             provider?.setReadOnly(true);
             useEditorStore.getState().announce(ERROR_CONTENT.removedFromBoard);
             toastRef.current?.pushToast({
@@ -471,6 +499,7 @@ export function BoardEditorPage({
             maxObjectsPerBoard: me.limits.maxObjectsPerBoard,
             maxDocBytes: me.limits.maxDocBytes,
           };
+          setHasVersionHistory(me.limits.versionHistoryDays !== null || me.limits.configurable);
           evaluateDocCap();
           setLocalPresenceUser({
             id: me.id,
@@ -522,6 +551,7 @@ export function BoardEditorPage({
     readOnly,
     apiClient,
     createWebSocket,
+    queryClient,
   ]);
 
   // Global keyboard shortcuts for tools, zoom, selection, and undo/redo
@@ -738,6 +768,39 @@ export function BoardEditorPage({
     toastRef.current?.pushToast({ title: EDITOR_CONTENT.localCopyDownloaded });
   }, [parsedId, boardMeta]);
 
+  const handleExitPreview = useCallback(() => {
+    controllerRef.current?.setPreviewObjects(null);
+    setPreviewVersion(null);
+  }, []);
+
+  const handlePreviewVersion = useCallback(
+    (version: BoardVersion) => {
+      if (!parsedId.success || apiClient === null) return;
+      const boardId = parsedId.data;
+      const label = resolveVersionDisplayLabel(version);
+      void apiClient
+        .getVersionSnapshot(boardId, version.id)
+        .then((bytes) => {
+          const scratchDoc = createBoardDoc({ initializeMeta: false });
+          try {
+            Y.applyUpdate(scratchDoc, bytes);
+            const { valid } = readAllObjects(scratchDoc);
+            controllerRef.current?.setPreviewObjects(valid);
+            setPreviewVersion({ id: version.id, label });
+          } finally {
+            scratchDoc.destroy();
+          }
+        })
+        .catch((err: unknown) => {
+          toastRef.current?.pushToast({
+            title: describeApiError(err).message,
+            variant: "error",
+          });
+        });
+    },
+    [parsedId, apiClient],
+  );
+
   const avatarUsers = useMemo(() => {
     const out: { id: string; name: string; avatarUrl?: string | null; color?: string }[] = [];
     const seenIds = new Set<string>();
@@ -822,8 +885,32 @@ export function BoardEditorPage({
         </div>
       )}
 
-      {(accessRevoked || connectionStatus === "offline" || docCapExceeded) && (
+      {(accessRevoked ||
+        connectionStatus === "offline" ||
+        docCapExceeded ||
+        previewVersion !== null) && (
         <div className="pointer-events-none absolute top-3 left-1/2 z-10 flex w-full max-w-xl -translate-x-1/2 flex-col items-center gap-2 px-4">
+          {previewVersion !== null && (
+            <div
+              role="status"
+              data-testid="version-preview-banner"
+              className="pointer-events-auto flex w-full items-center justify-between gap-3 rounded-lg border border-accent/40 bg-surface-1 px-3 py-2 shadow-[var(--menu-shadow)]"
+            >
+              <div className="flex items-center gap-2 type-caption text-ink">
+                <Eye className="h-4 w-4 shrink-0 text-accent" aria-hidden="true" />
+                <span>{VERSION_HISTORY_CONTENT.previewBanner(previewVersion.label)}</span>
+              </div>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={handleExitPreview}
+                data-testid="exit-version-preview-button"
+              >
+                {VERSION_HISTORY_CONTENT.exitPreviewButton}
+              </Button>
+            </div>
+          )}
           {accessRevoked && (
             <div
               role="alert"
@@ -907,17 +994,38 @@ export function BoardEditorPage({
         )}
 
         {boardMeta !== null && !accessRevoked && (
-          <Button
-            type="button"
-            variant="primary"
-            size="sm"
-            onClick={() => {
-              setShareOpen(true);
-            }}
-          >
-            <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{SHARE_CONTENT.button}</span>
-          </Button>
+          <>
+            <Tooltip content={VERSION_HISTORY_CONTENT.button}>
+              <button
+                type="button"
+                aria-label={VERSION_HISTORY_CONTENT.button}
+                aria-pressed={historyOpen}
+                onClick={() => {
+                  setHistoryOpen((prev) => !prev);
+                }}
+                data-testid="version-history-button"
+                className={`inline-flex h-8 w-8 items-center justify-center rounded-md transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent cursor-pointer ${
+                  historyOpen
+                    ? "bg-accent-tint text-accent"
+                    : "text-ink-muted hover:bg-surface-2 hover:text-ink"
+                }`}
+              >
+                <History className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            </Tooltip>
+
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              onClick={() => {
+                setShareOpen(true);
+              }}
+            >
+              <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{SHARE_CONTENT.button}</span>
+            </Button>
+          </>
         )}
 
         {readOnly === undefined && !serverReadOnly && (
@@ -1043,6 +1151,21 @@ export function BoardEditorPage({
           onOpenChange={setShareOpen}
           board={boardMeta}
           currentUserId={localPresenceUser?.id ?? null}
+        />
+      )}
+
+      {boardMeta !== null && !accessRevoked && (
+        <VersionHistoryPanel
+          open={historyOpen}
+          boardId={boardMeta.id}
+          myRole={boardMeta.myRole}
+          hasVersionHistory={hasVersionHistory}
+          previewingVersionId={previewVersion?.id ?? null}
+          onPreview={handlePreviewVersion}
+          onExitPreview={handleExitPreview}
+          onClose={() => {
+            setHistoryOpen(false);
+          }}
         />
       )}
 

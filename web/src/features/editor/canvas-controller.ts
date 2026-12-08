@@ -291,6 +291,8 @@ export class BoardController {
   private readonly onObjectsChanged?: () => void;
 
   private objects: readonly BoardObject[] = [];
+  private previewObjects: readonly BoardObject[] | null = null;
+  private previewSpatialIndex: BoardSpatialIndex | null = null;
   private objectHashMap = new Map<number, BoardObject>();
   private knownObjectIds = new Set<string>();
   private readonly transformOverrides = new Map<string, TransformOverride>();
@@ -520,6 +522,22 @@ export class BoardController {
   }
 
   markDirty(): void {
+    this.renderer.markDirty();
+  }
+
+  /**
+   * Render a read-only snapshot from a scratch client doc without mutating the live `Y.Doc`.
+   * Pass `null` to return to the live board state.
+   */
+  setPreviewObjects(objects: readonly BoardObject[] | null): void {
+    this.previewObjects = objects;
+    if (objects !== null) {
+      const idx = new BoardSpatialIndex();
+      idx.rebuild(objects);
+      this.previewSpatialIndex = idx;
+    } else {
+      this.previewSpatialIndex = null;
+    }
     this.renderer.markDirty();
   }
 
@@ -1677,6 +1695,20 @@ export class BoardController {
 
   private getRenderSceneState(): RenderSceneState {
     const state = useEditorStore.getState();
+    if (this.previewObjects !== null && this.previewSpatialIndex !== null) {
+      return {
+        objects: this.previewObjects,
+        spatialIndex: this.previewSpatialIndex,
+        camera: state.camera,
+        selectedIds: new Set<string>(),
+        editingObjectId: null,
+        marqueeRect: null,
+        draft: null,
+        keepAnimating: false,
+        showGrid: state.showGrid,
+      };
+    }
+
     let renderObjects = this.objects;
     let overrideHashMap: Map<number, BoardObject> | null = null;
 

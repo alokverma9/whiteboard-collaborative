@@ -97,6 +97,10 @@ function renderDashboard(apiOverrides: Partial<ApiClient>, deleteGraceMs = 5000)
     revokeShareLink: () => Promise.resolve(undefined),
     redeemShareLink: () => Promise.reject(new Error("unused")),
     createWsTicket: () => Promise.reject(new Error("unused")),
+    listVersions: () => Promise.resolve([]),
+    createVersion: () => Promise.reject(new Error("unused")),
+    getVersionSnapshot: () => Promise.reject(new Error("unused")),
+    restoreVersion: () => Promise.reject(new Error("unused")),
     ...apiOverrides,
   };
 

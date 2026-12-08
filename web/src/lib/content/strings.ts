@@ -390,6 +390,40 @@ export const SHARE_CONTENT = {
   },
 } as const;
 
+export const VERSION_HISTORY_CONTENT = {
+  button: "Version history",
+  panelTitle: "Version history",
+  closePanel: "Close version history",
+  saveVersionButton: "Save version",
+  savingVersionButton: "Saving…",
+  versionNameLabel: "Version name",
+  versionNamePlaceholder: "Version name",
+  versionNameValidation: "Enter a version name between 1 and 120 characters.",
+  versionSavedToast: (label: string) => `Saved version "${label}".`,
+  loadingVersions: "Loading version history",
+  emptyVersions: "No saved versions yet. Checkpoints are created automatically while you edit.",
+  autoCheckpointLabel: "Auto checkpoint",
+  preRestoreLabel: "Before restore",
+  rowMeta: (label: string, time: string, count: number) =>
+    `${label} · ${time} · ${String(count)} objects`,
+  previewButton: "Preview",
+  exitPreviewButton: "Exit preview",
+  previewBanner: (label: string) => `Previewing "${label}" (read-only)`,
+  previewLoading: "Loading version preview…",
+  restoreButton: "Restore",
+  restoreConfirmTitle: (label: string) => `Restore "${label}"?`,
+  restoreConfirmBody:
+    "Everyone on the board will see the board return to this version. We'll save the current state first so you can go back.",
+  restoreConfirmSubmit: "Restore version",
+  restoringSubmit: "Restoring…",
+  restoreConfirmCancel: "Cancel",
+  restoredToast: (label: string) => `Restored board to "${label}".`,
+  planGatedTitle: "Version history is available on Team.",
+  planGatedBody:
+    "Upgrade to Team to browse automatic checkpoints, save named versions, preview past states, and restore in one click.",
+  seePlansButton: "See plans",
+} as const;
+
 export const NOT_FOUND_CONTENT = {
   title: "Page not found",
   body: "The page you're looking for doesn't exist or has moved.",

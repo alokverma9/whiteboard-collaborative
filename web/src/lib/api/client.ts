@@ -3,22 +3,27 @@ import {
   BoardMemberListSchema,
   BoardMemberSchema,
   BoardSchema,
+  BoardVersionListSchema,
+  BoardVersionSchema,
   CreateShareLinkResponseSchema,
   ListBoardsResponseSchema,
   MeResponseSchema,
   PlansResponseSchema,
   ProblemDetailsSchema,
+  RestoreVersionResponseSchema,
   ShareLinkMetadataListSchema,
   WsTicketResponseSchema,
   type Board,
   type BoardMember,
   type BoardScope,
+  type BoardVersion,
   type CollaboratorRole,
   type CreateShareLinkInput,
   type CreateShareLinkResponse,
   type ListBoardsResponse,
   type MeResponse,
   type PlansResponse,
+  type RestoreVersionResponse,
   type ShareLinkMetadata,
   type WsTicketResponse,
 } from "./types";
@@ -135,6 +140,14 @@ export interface ApiClient {
   revokeShareLink: (boardId: string, linkId: string) => Promise<void>;
   redeemShareLink: (token: string, signal?: AbortSignal) => Promise<Board>;
   createWsTicket: (boardId: string, signal?: AbortSignal) => Promise<WsTicketResponse>;
+  listVersions: (boardId: string, signal?: AbortSignal) => Promise<BoardVersion[]>;
+  createVersion: (boardId: string, label: string) => Promise<BoardVersion>;
+  getVersionSnapshot: (
+    boardId: string,
+    versionId: string,
+    signal?: AbortSignal,
+  ) => Promise<Uint8Array>;
+  restoreVersion: (boardId: string, versionId: string) => Promise<RestoreVersionResponse>;
 }
 
 export function normalizeBaseUrl(rawUrl: string | undefined): string {
@@ -357,5 +370,44 @@ export function createApiClient({
         wsUrl: resolveWebSocketUrl(normalizedBase, ticket.wsUrl),
       };
     },
+    listVersions: (boardId, signal) =>
+      requestJson(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/versions`,
+        BoardVersionListSchema,
+        {
+          auth: true,
+          ...(signal !== undefined ? { signal } : {}),
+        },
+      ),
+    createVersion: (boardId, label) =>
+      requestJson(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/versions`,
+        BoardVersionSchema,
+        {
+          auth: true,
+          method: "POST",
+          body: { label },
+        },
+      ),
+    getVersionSnapshot: async (boardId, versionId, signal) => {
+      const response = await requestRaw(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/versions/${encodeURIComponent(versionId)}/snapshot`,
+        {
+          auth: true,
+          ...(signal !== undefined ? { signal } : {}),
+        },
+      );
+      const buffer = await response.arrayBuffer();
+      return new Uint8Array(buffer);
+    },
+    restoreVersion: (boardId, versionId) =>
+      requestJson(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/versions/${encodeURIComponent(versionId)}/restore`,
+        RestoreVersionResponseSchema,
+        {
+          auth: true,
+          method: "POST",
+        },
+      ),
   };
 }

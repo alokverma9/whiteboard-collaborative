@@ -119,3 +119,24 @@ export interface CreateShareLinkInput {
   readonly expiresInSeconds?: number;
   readonly maxUses?: number;
 }
+
+export const VersionKindSchema = z.enum(["auto", "manual", "pre_restore"]);
+export type VersionKind = z.infer<typeof VersionKindSchema>;
+
+export const BoardVersionSchema = z.object({
+  id: z.uuid(),
+  kind: VersionKindSchema,
+  label: z.string().nullable(),
+  createdAt: z.string(),
+  createdBy: z.uuid().nullable(),
+  objectCount: z.number().int().nonnegative(),
+});
+export type BoardVersion = z.infer<typeof BoardVersionSchema>;
+
+export const BoardVersionListSchema = z.array(BoardVersionSchema);
+
+export const RestoreVersionResponseSchema = z.object({
+  restoredVersionId: z.uuid(),
+  preRestoreVersionId: z.uuid(),
+});
+export type RestoreVersionResponse = z.infer<typeof RestoreVersionResponseSchema>;

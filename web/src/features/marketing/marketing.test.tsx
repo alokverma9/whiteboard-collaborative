@@ -95,6 +95,10 @@ function makeMockApi(overrides: Partial<ApiClient> = {}): ApiClient {
     revokeShareLink: () => Promise.reject(new Error("unused")),
     redeemShareLink: () => Promise.reject(new Error("unused")),
     createWsTicket: () => Promise.reject(new Error("unused")),
+    listVersions: () => Promise.resolve([]),
+    createVersion: () => Promise.reject(new Error("unused")),
+    getVersionSnapshot: () => Promise.reject(new Error("unused")),
+    restoreVersion: () => Promise.reject(new Error("unused")),
     ...overrides,
   };
 }

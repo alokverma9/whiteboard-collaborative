@@ -1093,6 +1093,24 @@ export class BoardController {
     }
   }
 
+  /** Cancel any in-flight drawing/moving/resizing gesture without committing changes. */
+  cancelMutatingGesture(): void {
+    if (this.gesture === null || this.gesture.kind === "pan") {
+      return;
+    }
+    if (this.gesture.kind === "pen" && this.gesture.liveStream !== null) {
+      if (this.gesture.liveStream.flushTimer !== null) {
+        clearTimeout(this.gesture.liveStream.flushTimer);
+        this.gesture.liveStream.flushTimer = null;
+      }
+    }
+    this.gesture = null;
+    this.draft = null;
+    this.marqueeRect = null;
+    this.transformOverrides.clear();
+    this.renderer.markDirty();
+  }
+
   handlePointerUp(e: PointerEvent): void {
     if (this.disposed) return;
     this.activePointers.delete(e.pointerId);
@@ -1110,6 +1128,16 @@ export class BoardController {
         return;
       case "pen": {
         this.draft = null;
+        if (state.readOnly) {
+          if (
+            gesture.liveStream?.flushTimer !== null &&
+            gesture.liveStream?.flushTimer !== undefined
+          ) {
+            clearTimeout(gesture.liveStream.flushTimer);
+          }
+          this.renderer.markDirty();
+          return;
+        }
         if (gesture.liveStream !== null) {
           this.flushPenLiveStream(gesture.liveStream, true);
         }
@@ -1119,12 +1147,14 @@ export class BoardController {
       }
       case "shape": {
         this.draft = null;
-        this.commitShapeGesture(gesture);
+        if (!state.readOnly) {
+          this.commitShapeGesture(gesture);
+        }
         this.renderer.markDirty();
         return;
       }
       case "move": {
-        if (gesture.moved && this.transformOverrides.size > 0) {
+        if (!state.readOnly && gesture.moved && this.transformOverrides.size > 0) {
           this.commitTransformOverrides();
         }
         this.transformOverrides.clear();
@@ -1132,7 +1162,7 @@ export class BoardController {
         return;
       }
       case "resize": {
-        if (gesture.resized && this.transformOverrides.size > 0) {
+        if (!state.readOnly && gesture.resized && this.transformOverrides.size > 0) {
           this.commitTransformOverrides();
         }
         this.transformOverrides.clear();

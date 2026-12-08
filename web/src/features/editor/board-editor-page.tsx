@@ -1,19 +1,22 @@
-import { Eye, Grid3x3, HelpCircle, Minus, Plus } from "lucide-react";
+import { Eye, Grid3x3, HelpCircle, Minus, Plus, Share2 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 import { z } from "zod";
 import { NotFoundPage } from "../../app/not-found-page";
 import { ErrorBanner } from "../../components/error-banner";
 import { AvatarStack } from "../../components/ui/avatar";
+import { Button } from "../../components/ui/button";
 import { useOptionalToast } from "../../components/ui/toast-context";
 import { Tooltip } from "../../components/ui/tooltip";
 import { useOptionalApi } from "../../lib/api/api-context";
 import { ApiError } from "../../lib/api/client";
+import type { Board } from "../../lib/api/types";
 import { useAuthSession } from "../../lib/auth/auth-context";
-import { EDITOR_CONTENT, ERROR_CONTENT } from "../../lib/content/strings";
+import { EDITOR_CONTENT, ERROR_CONTENT, SHARE_CONTENT } from "../../lib/content/strings";
 import type { BoardObject, StickyObject, TextObject, ZOrderDirection } from "../../lib/crdt";
 import { BoardWsProvider, type ConnectionStatus, type WebSocketLike } from "../../lib/ws";
 import { PresenceSendThrottler, presenceColorForUser, type RemotePeerInfo } from "../presence";
+import { ShareDialog } from "../sharing/share-dialog";
 import { BoardController } from "./canvas-controller";
 import { ConnectionStatusChip } from "./connection-status-chip";
 import { useEditorStore, type ToolId } from "./editor-store";
@@ -75,6 +78,9 @@ export function BoardEditorPage({
   const [editingObject, setEditingObject] = useState<TextObject | StickyObject | null>(null);
   const [localReadOnlyPreview, setLocalReadOnlyPreview] = useState(false);
   const [serverReadOnly, setServerReadOnly] = useState(false);
+  const [accessRevoked, setAccessRevoked] = useState(false);
+  const [boardMeta, setBoardMeta] = useState<Board | null>(null);
+  const [shareOpen, setShareOpen] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus | null>(null);
   const [remoteCollaborators, setRemoteCollaborators] = useState<readonly RemotePeerInfo[]>([]);
   const [localPresenceUser, setLocalPresenceUser] = useState<{
@@ -96,6 +102,9 @@ export function BoardEditorPage({
 
   // Sync prop/role-driven read-only state into Zustand store and WS provider
   useEffect(() => {
+    if (effectiveReadOnly) {
+      controllerRef.current?.cancelMutatingGesture();
+    }
     useEditorStore.getState().setReadOnly(effectiveReadOnly);
     providerRef.current?.setReadOnly(effectiveReadOnly);
     controllerRef.current?.markDirty();
@@ -114,6 +123,9 @@ export function BoardEditorPage({
     }
 
     setServerReadOnly(false);
+    setAccessRevoked(false);
+    setBoardMeta(null);
+    setShareOpen(false);
     setRemoteCollaborators([]);
     setLocalPresenceUser(null);
     setFatalBoardError(null);
@@ -217,13 +229,24 @@ export function BoardEditorPage({
     const metaAbort = new AbortController();
 
     if (apiClient !== null) {
-      const syncBoardRole = async () => {
+      let lastServerReadOnly = false;
+      const syncBoardRole = async (notifyOnChange = false) => {
         try {
           const board = await apiClient.getBoard(boardId, metaAbort.signal);
           if (metaAbort.signal.aborted) return;
+          setBoardMeta(board);
           const isViewer = board.myRole === "viewer";
+          const changed = lastServerReadOnly !== isViewer;
+          lastServerReadOnly = isViewer;
           setServerReadOnly(isViewer);
           provider?.setReadOnly(Boolean(readOnly) || isViewer);
+          if (notifyOnChange && changed) {
+            const msg = isViewer
+              ? EDITOR_CONTENT.viewOnlyBanner
+              : EDITOR_CONTENT.announcements.readOnlyOff;
+            useEditorStore.getState().announce(msg);
+            toastRef.current?.pushToast({ title: msg });
+          }
         } catch (err) {
           if (metaAbort.signal.aborted) return;
           if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
@@ -302,7 +325,7 @@ export function BoardEditorPage({
             provider?.setReadOnly(true);
             toastRef.current?.pushToast({ title: EDITOR_CONTENT.viewOnlyBanner });
           } else if (msg.code === "role_changed") {
-            void syncBoardRole();
+            void syncBoardRole(true);
           } else if (msg.code === "limit_reached") {
             useEditorStore.getState().announce(EDITOR_CONTENT.announcements.limitReached);
             toastRef.current?.pushToast({
@@ -316,7 +339,10 @@ export function BoardEditorPage({
         onFatalError: (reason) => {
           if (reason === "forbidden") {
             setServerReadOnly(true);
+            setAccessRevoked(true);
+            setShareOpen(false);
             provider?.setReadOnly(true);
+            useEditorStore.getState().announce(ERROR_CONTENT.removedFromBoard);
             toastRef.current?.pushToast({
               title: ERROR_CONTENT.removedFromBoard,
               variant: "error",
@@ -410,7 +436,7 @@ export function BoardEditorPage({
 
     const onKeyDown = (e: KeyboardEvent) => {
       const store = useEditorStore.getState();
-      if (isEditableTarget(e.target) || store.shortcutsOpen) {
+      if (isEditableTarget(e.target) || store.shortcutsOpen || shareOpen) {
         return;
       }
 
@@ -527,6 +553,9 @@ export function BoardEditorPage({
       const mappedTool = TOOL_KEY_MAP[lower];
       if (mappedTool !== undefined) {
         e.preventDefault();
+        if (store.readOnly && mappedTool.id !== "select" && mappedTool.id !== "hand") {
+          return;
+        }
         store.setTool(mappedTool.id);
         store.announce(EDITOR_CONTENT.announcements.toolSelected(mappedTool.label));
       }
@@ -551,7 +580,7 @@ export function BoardEditorPage({
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
     };
-  }, [parsedId.success]);
+  }, [parsedId.success, shareOpen]);
 
   const handleUndo = useCallback(() => {
     controllerRef.current?.undo();
@@ -677,7 +706,7 @@ export function BoardEditorPage({
         />
       )}
 
-      {objectCount === 0 && (
+      {objectCount === 0 && !effectiveReadOnly && (
         <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4">
           <p className="rounded-lg border border-hairline bg-surface-1/90 px-4 py-2 type-body text-ink-muted">
             {EDITOR_CONTENT.emptyHint}
@@ -710,6 +739,20 @@ export function BoardEditorPage({
           <div className="px-1">
             <ConnectionStatusChip status={connectionStatus} />
           </div>
+        )}
+
+        {boardMeta !== null && !accessRevoked && (
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            onClick={() => {
+              setShareOpen(true);
+            }}
+          >
+            <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{SHARE_CONTENT.button}</span>
+          </Button>
         )}
 
         {readOnly === undefined && !serverReadOnly && (
@@ -828,6 +871,15 @@ export function BoardEditorPage({
           useEditorStore.getState().setShortcutsOpen(open);
         }}
       />
+
+      {boardMeta !== null && (
+        <ShareDialog
+          open={shareOpen}
+          onOpenChange={setShareOpen}
+          board={boardMeta}
+          currentUserId={localPresenceUser?.id ?? null}
+        />
+      )}
 
       <div role="status" aria-live="polite" className="sr-only">
         {liveAnnouncement}

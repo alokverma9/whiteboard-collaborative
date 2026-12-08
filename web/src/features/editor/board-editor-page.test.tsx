@@ -9,7 +9,7 @@ import { ApiProvider } from "../../lib/api/api-provider";
 import type { ApiClient } from "../../lib/api/client";
 import type { AuthSession } from "../../lib/auth/auth-context";
 import { AuthProvider } from "../../lib/auth/clerk-auth-provider";
-import { EDITOR_CONTENT } from "../../lib/content/strings";
+import { EDITOR_CONTENT, ERROR_CONTENT } from "../../lib/content/strings";
 import { createBoardDoc, createObject } from "../../lib/crdt";
 import { ThemeProvider } from "../../lib/theme/theme-provider";
 import {
@@ -207,6 +207,13 @@ describe("BoardEditorPage chrome & shortcuts", () => {
       createBoard: () => Promise.reject(new Error("unused")),
       renameBoard: () => Promise.reject(new Error("unused")),
       deleteBoard: () => Promise.resolve(undefined),
+      listMembers: () => Promise.resolve([]),
+      updateMemberRole: () => Promise.reject(new Error("unused")),
+      removeMember: () => Promise.resolve(undefined),
+      listShareLinks: () => Promise.resolve([]),
+      createShareLink: () => Promise.reject(new Error("unused")),
+      revokeShareLink: () => Promise.resolve(undefined),
+      redeemShareLink: () => Promise.reject(new Error("unused")),
       createWsTicket: vi.fn((boardId: string) =>
         Promise.resolve({
           ticket: "live-ticket",
@@ -403,6 +410,13 @@ describe("BoardEditorPage chrome & shortcuts", () => {
       createBoard: () => Promise.reject(new Error("unused")),
       renameBoard: () => Promise.reject(new Error("unused")),
       deleteBoard: () => Promise.resolve(undefined),
+      listMembers: () => Promise.resolve([]),
+      updateMemberRole: () => Promise.reject(new Error("unused")),
+      removeMember: () => Promise.resolve(undefined),
+      listShareLinks: () => Promise.resolve([]),
+      createShareLink: () => Promise.reject(new Error("unused")),
+      revokeShareLink: () => Promise.resolve(undefined),
+      redeemShareLink: () => Promise.reject(new Error("unused")),
       createWsTicket: () =>
         Promise.resolve({
           ticket: "presence-ticket",
@@ -504,5 +518,163 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     });
     expect(screen.getByLabelText("1 collaborators")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Bob left.");
+  });
+
+  it("downgrades toolbar live on CONTROL role_changed and handles 4403 revocation", async () => {
+    let activeSocket: (WebSocketLike & { sent: Uint8Array[]; readyState: number }) | null = null;
+    let currentRole: "editor" | "viewer" = "editor";
+
+    const apiClient: ApiClient = {
+      getPlans: () => Promise.reject(new Error("unused")),
+      getMe: () =>
+        Promise.resolve({
+          id: "01930000-0000-7000-8000-000000000001",
+          displayName: "Ada Lovelace",
+          avatarUrl: null,
+          plan: "free",
+          boardCount: 1,
+          limits: {
+            tier: "free",
+            maxBoards: 3,
+            maxCollaboratorsPerBoard: 3,
+            maxObjectsPerBoard: 1000,
+            maxDocBytes: 2_097_152,
+            exportFormats: ["png", "svg"],
+            versionHistoryDays: null,
+            workspacesEnabled: false,
+            configurable: false,
+          },
+        }),
+      listBoards: () => Promise.resolve({ items: [], nextCursor: null }),
+      getBoard: (id) =>
+        Promise.resolve({
+          id,
+          title: "Live ACL Board",
+          visibility: "private",
+          ownerId: "01930000-0000-7000-8000-0000000000aa",
+          workspaceId: null,
+          myRole: currentRole,
+          objectCount: 0,
+          updatedAt: "2026-12-08T00:00:00Z",
+          createdAt: "2026-12-08T00:00:00Z",
+        }),
+      createBoard: () => Promise.reject(new Error("unused")),
+      renameBoard: () => Promise.reject(new Error("unused")),
+      deleteBoard: () => Promise.resolve(undefined),
+      listMembers: () => Promise.resolve([]),
+      updateMemberRole: () => Promise.reject(new Error("unused")),
+      removeMember: () => Promise.resolve(undefined),
+      listShareLinks: () => Promise.resolve([]),
+      createShareLink: () => Promise.reject(new Error("unused")),
+      revokeShareLink: () => Promise.resolve(undefined),
+      redeemShareLink: () => Promise.reject(new Error("unused")),
+      createWsTicket: () =>
+        Promise.resolve({
+          ticket: "acl-ticket",
+          expiresAt: "2026-12-08T01:00:00Z",
+          wsUrl:
+            "ws://127.0.0.1:8080/ws/boards/01930000-0000-7000-8000-000000000010?ticket=acl-ticket",
+        }),
+    };
+
+    render(
+      <ThemeProvider>
+        <TooltipProvider>
+          <ToastProvider>
+            <AuthProvider sessionOverride={SIGNED_IN}>
+              <ApiProvider client={apiClient}>
+                <MemoryRouter initialEntries={["/b/01930000-0000-7000-8000-000000000010"]}>
+                  <Routes>
+                    <Route
+                      path="/b/:id"
+                      element={
+                        <BoardEditorPage
+                          createWebSocket={() => {
+                            const sock: WebSocketLike & { sent: Uint8Array[]; readyState: number } =
+                              {
+                                readyState: 0,
+                                binaryType: "arraybuffer",
+                                onopen: null,
+                                onmessage: null,
+                                onerror: null,
+                                onclose: null,
+                                sent: [],
+                                send(data) {
+                                  if (data instanceof Uint8Array) {
+                                    sock.sent.push(new Uint8Array(data));
+                                  }
+                                },
+                                close() {
+                                  sock.readyState = 3;
+                                },
+                              };
+                            activeSocket = sock;
+                            return sock;
+                          }}
+                        />
+                      }
+                    />
+                  </Routes>
+                </MemoryRouter>
+              </ApiProvider>
+            </AuthProvider>
+          </ToastProvider>
+        </TooltipProvider>
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(activeSocket).not.toBeNull();
+    });
+
+    act(() => {
+      if (activeSocket === null) return;
+      activeSocket.readyState = 1;
+      activeSocket.onopen?.(new Event("open"));
+      const s1 = encodeSyncStep1(new Uint8Array([0]));
+      const s2 = encodeSyncStep2(new Uint8Array([0, 0]));
+      if (s1) activeSocket.onmessage?.({ data: s1.slice().buffer } as MessageEvent);
+      if (s2) activeSocket.onmessage?.({ data: s2.slice().buffer } as MessageEvent);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: EDITOR_CONTENT.tools.pen })).toBeInTheDocument();
+    });
+
+    // Server downgrades user to viewer and emits CONTROL role_changed
+    currentRole = "viewer";
+    act(() => {
+      const payload = new TextEncoder().encode(
+        JSON.stringify({
+          code: "role_changed",
+          detail: "Your board role changed to viewer.",
+        }),
+      );
+      const ctrl = new Uint8Array(1 + payload.byteLength);
+      ctrl[0] = FrameType.Control;
+      ctrl.set(payload, 1);
+      activeSocket?.onmessage?.({ data: ctrl.buffer } as MessageEvent);
+    });
+
+    await waitFor(() => {
+      const viewOnlyBar = screen.getByRole("region", { name: EDITOR_CONTENT.toolbarAriaLabel });
+      expect(viewOnlyBar).toHaveTextContent(EDITOR_CONTENT.viewOnlyBanner);
+    });
+    expect(
+      screen.queryByRole("button", { name: EDITOR_CONTENT.tools.pen }),
+    ).not.toBeInTheDocument();
+
+    // Server revokes user with 4403
+    act(() => {
+      activeSocket?.onclose?.(new CloseEvent("close", { code: 4403, reason: "forbidden" }));
+    });
+
+    await waitFor(() => {
+      expect(screen.getAllByText(ERROR_CONTENT.removedFromBoard).length).toBeGreaterThanOrEqual(1);
+    });
+    expect(screen.getByTestId("connection-status-chip")).toHaveAttribute(
+      "data-status",
+      "disconnected",
+    );
   });
 });

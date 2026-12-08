@@ -341,6 +341,7 @@ export class BoardController {
     this.doc.on("afterTransaction", this.handleDocUpdate);
     this.undoManager.on("stack-item-added", this.handleUndoChange);
     this.undoManager.on("stack-item-popped", this.handleUndoChange);
+    this.undoManager.on("stack-cleared", this.handleUndoChange);
     this.syncObjectsFromDoc();
     this.renderer.start();
   }
@@ -369,6 +370,7 @@ export class BoardController {
     this.doc.off("afterTransaction", this.handleDocUpdate);
     this.undoManager.off("stack-item-added", this.handleUndoChange);
     this.undoManager.off("stack-item-popped", this.handleUndoChange);
+    this.undoManager.off("stack-cleared", this.handleUndoChange);
     this.undoManager.destroy();
     this.renderer.stop();
     this.doc.destroy();
@@ -731,16 +733,19 @@ export class BoardController {
     if (existing.type === "text" && trimmed.length === 0) {
       deleteObjects(this.doc, [id], LOCAL_ORIGIN);
       state.clearSelection();
+      this.undoManager.stopCapturing();
       return;
     }
 
     if (existing.type === "text") {
       const box = measureTextBox(finalText, existing.fontSize, this.getTextFontSans());
       updateObject(this.doc, id, { text: finalText, w: box.w, h: box.h }, LOCAL_ORIGIN);
+      this.undoManager.stopCapturing();
       return;
     }
 
     updateObject(this.doc, id, { text: finalText }, LOCAL_ORIGIN);
+    this.undoManager.stopCapturing();
   }
 
   finishActiveTextEditing(): void {
@@ -881,6 +886,7 @@ export class BoardController {
         state.setTool("select");
         state.setSelection(new Set([id]));
         state.setEditingObjectId(id);
+        this.undoManager.stopCapturing();
         return;
       }
       case "sticky": {
@@ -903,6 +909,7 @@ export class BoardController {
         state.setTool("select");
         state.setSelection(new Set([id]));
         state.setEditingObjectId(id);
+        this.undoManager.stopCapturing();
         return;
       }
       case "select": {
@@ -1204,6 +1211,7 @@ export class BoardController {
       6 / state.camera.zoom,
     );
     if (hit !== null && (hit.type === "text" || hit.type === "sticky")) {
+      this.undoManager.stopCapturing();
       state.setSelection(new Set([hit.id]));
       state.setEditingObjectId(hit.id);
     }

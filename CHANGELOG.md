@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `BlobStore` wrapper over `object_store` (`LocalFileSystem` and `InMemory`) in `inkroom-store` with `boards/{id}/snapshots/{ts}.bin` key layout, `/readyz` blob store health probe, and `BoardUpdatesRepo` for loading, appending, and compacting `board_updates` (`P09-01`).
+- Room state hydration (`RoomPersistence` / `ServerRoomPersistence`) reconstructing `yrs::Doc` from compacted V2 snapshot plus uncompacted V2 update tail on first join, with `room_first_join_seconds` latency metric (`P09-02`).
+- Write-behind persistence buffer in `RoomActor` merging V1 updates into V2 storage (`1 s` / `64 KiB` triggers), exponential backoff retries on transient DB errors, `persist_flush_seconds` metric, and bounded-buffer `CONTROL read_only` protection (`P09-03`).
+- Automatic snapshot compaction (> 500 tail rows or > 2 MiB tail bytes, and on idle eviction), updating `boards.snapshot_key`, `snapshot_update_id`, `object_count`, and `size_bytes`, with `snapshot_bytes` and `room_compactions_total` metrics (`P09-04`).
+- Configurable idle room eviction (`ROOM_IDLE_SECS`) writing a final snapshot before freeing room memory (`rooms_active` returns to 0), plus graceful shutdown flushing all active rooms within `SHUTDOWN_TIMEOUT_SECS` (`P09-05`).
+- Per-plan document byte cap enforced pre-apply and object-count cap enforced on load and post-apply (`D-018`, `S-20`), disconnecting offending connections with `CONTROL limit_reached` and `4413` and locking over-cap rooms read-only (`P09-06`).
+- End-to-end persistence lifecycle integration tests covering graceful shutdown, `kill -9` abrupt restart with client re-merge, compaction, idle eviction returning `rooms_active` to `0`, and byte/object caps (`P09-07`).
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

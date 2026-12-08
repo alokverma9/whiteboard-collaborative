@@ -98,6 +98,11 @@ pub async fn put_member(
     .await
     .map_err(map_store_error)?;
 
+    state
+        .rooms()
+        .member_changed(board_id, target_user_id, Some(member.role))
+        .await;
+
     let user = UserRepo::find_by_id(pool, member.user_id)
         .await
         .map_err(map_store_error)?
@@ -150,7 +155,13 @@ pub async fn delete_member(
         .await
         .map_err(map_store_error)?
     {
-        RemoveMemberOutcome::Removed => Ok(StatusCode::NO_CONTENT),
+        RemoveMemberOutcome::Removed => {
+            state
+                .rooms()
+                .member_changed(board_id, target_user_id, None)
+                .await;
+            Ok(StatusCode::NO_CONTENT)
+        }
         RemoveMemberOutcome::NotFound => Err(AppError::not_found("Board member not found.")),
         RemoveMemberOutcome::CannotRemoveOwner => Err(AppError::new(
             ErrorCode::Conflict,

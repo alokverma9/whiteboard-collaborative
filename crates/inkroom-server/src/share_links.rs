@@ -280,6 +280,14 @@ pub async fn redeem_share_link(
         .map_err(map_store_error)?
     {
         RedeemShareLinkOutcome::Joined(board_with_role) => {
+            state
+                .rooms()
+                .member_changed(
+                    board_with_role.board.id,
+                    auth_user.user.id,
+                    Some(board_with_role.role),
+                )
+                .await;
             Ok(Json(BoardResponse::from(board_with_role)))
         }
         RedeemShareLinkOutcome::InvalidOrUnavailable => {

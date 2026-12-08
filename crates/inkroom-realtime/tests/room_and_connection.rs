@@ -1648,3 +1648,107 @@ async fn presence_lossy_queue_drops_under_load_without_affecting_doc_updates() {
     assert_eq!(conn_a.await.unwrap(), CloseReason::Normal);
     assert_eq!(conn_f.await.unwrap(), CloseReason::Normal);
 }
+
+async fn recv_control_code(
+    out_rx: &mut mpsc::Receiver<WsMessage>,
+    max_frame_bytes: usize,
+    expected: ControlCode,
+) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(WsMessage::Binary(bytes))) =
+            tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
+            && let Ok(Frame::Control(ctrl)) = Frame::decode(&bytes, max_frame_bytes)
+            && ctrl.code == expected
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn member_changed_downgrades_editor_to_viewer_and_revokes_with_4403() {
+    let cfg = RoomConfig::default();
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+    let owner_id = UserId::new_v7();
+    let bob_id = UserId::new_v7();
+
+    let (_owner_conn, in_owner, mut out_owner, conn_owner) =
+        join_peer_with_ws(&registry, board_id, owner_id, "Owner", Role::Owner, &cfg).await;
+    let (_bob_conn, in_bob, mut out_bob, conn_bob) =
+        join_peer_with_ws(&registry, board_id, bob_id, "Bob", Role::Editor, &cfg).await;
+
+    let _ = out_owner.recv().await.unwrap();
+    let _ = out_bob.recv().await.unwrap();
+
+    // 1. Downgrade Bob from Editor -> Viewer.
+    registry
+        .member_changed(board_id, bob_id, Some(Role::Viewer))
+        .await;
+    assert!(recv_control_code(&mut out_bob, cfg.max_frame_bytes, ControlCode::RoleChanged).await);
+
+    // Bob's subsequent UPDATE is dropped and answered with CONTROL read_only.
+    let update = make_object_insert_v1("after-downgrade");
+    in_bob
+        .send(WsMessage::Binary(encode_raw_yjs_frame(
+            FrameType::Update,
+            &update,
+        )))
+        .await
+        .unwrap();
+    assert!(recv_control_code(&mut out_bob, cfg.max_frame_bytes, ControlCode::ReadOnly).await);
+    while let Ok(Some(WsMessage::Binary(bytes))) =
+        tokio::time::timeout(Duration::from_millis(80), out_owner.recv()).await
+    {
+        assert!(
+            !matches!(
+                Frame::decode(&bytes, cfg.max_frame_bytes),
+                Ok(Frame::Update(_))
+            ),
+            "downgraded viewer update must not fan out to owner"
+        );
+    }
+
+    // 2. Upgrade Bob back to Editor -> UPDATE now succeeds and fans out to Owner.
+    registry
+        .member_changed(board_id, bob_id, Some(Role::Editor))
+        .await;
+    assert!(recv_control_code(&mut out_bob, cfg.max_frame_bytes, ControlCode::RoleChanged).await);
+
+    let allowed_update = make_object_insert_v1("after-upgrade");
+    in_bob
+        .send(WsMessage::Binary(encode_raw_yjs_frame(
+            FrameType::Update,
+            &allowed_update,
+        )))
+        .await
+        .unwrap();
+
+    let mut owner_received = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !owner_received && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(WsMessage::Binary(bytes))) =
+            tokio::time::timeout(Duration::from_millis(200), out_owner.recv()).await
+            && matches!(
+                Frame::decode(&bytes, cfg.max_frame_bytes),
+                Ok(Frame::Update(_))
+            )
+        {
+            owner_received = true;
+        }
+    }
+    assert!(owner_received);
+
+    // 3. Revoke Bob's access -> closes immediately with ForbiddenOrRevoked (4403).
+    registry.member_changed(board_id, bob_id, None).await;
+    let bob_close = tokio::time::timeout(Duration::from_secs(2), conn_bob)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_close, CloseReason::ForbiddenOrRevoked);
+
+    in_owner.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(conn_owner.await.unwrap(), CloseReason::Normal);
+}

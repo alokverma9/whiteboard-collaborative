@@ -214,6 +214,14 @@ pub enum RoomCommand {
         /// Original raw WebSocket frame bytes for zero-copy fan-out.
         raw: Bytes,
     },
+    /// Apply a live membership update for `user_id` (`Some(role)` updates role & emits
+    /// `CONTROL role_changed`; `None` revokes access and closes with `4403`).
+    MemberChanged {
+        /// Target user ID.
+        user_id: UserId,
+        /// New board role, or `None` if membership was revoked.
+        role: Option<Role>,
+    },
     /// Disconnect all connections belonging to `user_id` (e.g. role revoked `4403`).
     DisconnectUser {
         /// Target user ID.
@@ -395,6 +403,22 @@ impl RoomRegistry {
             }
         }
         Err(JoinError::RoomClosed)
+    }
+
+    /// Propagate a membership change (`Some(role)` or revocation `None`) to an active room.
+    pub async fn member_changed(&self, board_id: BoardId, user_id: UserId, role: Option<Role>) {
+        let handle = {
+            let guard = self
+                .rooms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&board_id).map(|entry| entry.handle.clone())
+        };
+        if let Some(handle) = handle {
+            let _ = handle
+                .send(RoomCommand::MemberChanged { user_id, role })
+                .await;
+        }
     }
 
     /// Disconnect all active sockets for `user_id` in `board_id` if the room is active.
@@ -760,6 +784,10 @@ impl RoomActor {
                 self.handle_inbound_frame(conn_id, frame, &raw);
                 false
             }
+            RoomCommand::MemberChanged { user_id, role } => {
+                self.handle_member_changed(user_id, role);
+                false
+            }
             RoomCommand::DisconnectUser { user_id, reason } => {
                 let matching: Vec<u32> = self
                     .connections
@@ -880,6 +908,47 @@ impl RoomActor {
                 metrics::record_lossy_drop();
             }
             metrics::record_frame_out(FrameType::PresenceBatch);
+        }
+    }
+
+    fn handle_member_changed(&mut self, user_id: UserId, new_role: Option<Role>) {
+        let Some(role) = new_role else {
+            let matching: Vec<u32> = self
+                .connections
+                .iter()
+                .filter(|(_, p)| p.user_id == user_id)
+                .map(|(&id, _)| id)
+                .collect();
+            for conn_id in matching {
+                self.remove_peer(conn_id, Some(CloseReason::ForbiddenOrRevoked));
+            }
+            return;
+        };
+
+        let matching: Vec<u32> = self
+            .connections
+            .iter()
+            .filter(|(_, p)| p.user_id == user_id && p.role != role)
+            .map(|(&id, _)| id)
+            .collect();
+
+        if matching.is_empty() {
+            return;
+        }
+
+        let detail = format!("Your board role changed to {}.", role.as_str());
+        for conn_id in matching {
+            if let Some(peer) = self.connections.get_mut(&conn_id) {
+                peer.role = role;
+            }
+            self.send_control_to_peer(conn_id, ControlCode::RoleChanged, &detail);
+            if self.doc_limit_read_only && can(role, Action::EditContent) {
+                self.send_control_to_peer(
+                    conn_id,
+                    ControlCode::LimitReached,
+                    "Board object limit reached; board is read-only.",
+                );
+            }
         }
     }
 

@@ -23,6 +23,7 @@ use inkroom_realtime::{
     queues::CloseReason,
     room::{JoinError, PeerIdentity},
 };
+use inkroom_store::MemberRepo;
 
 use crate::{
     error::{AppError, ErrorCode},
@@ -178,6 +179,25 @@ async fn handle_ws_socket(
         }
     };
 
+    let current_role = if let Some(pool) = state.db_pool() {
+        match MemberRepo::find_role(pool, board_id, ticket.user_id).await {
+            Ok(Some(role)) => role,
+            Ok(None) => {
+                close_with_reason(&mut socket, CloseReason::ForbiddenOrRevoked).await;
+                metrics::record_disconnect(CloseReason::ForbiddenOrRevoked.metric_label());
+                return;
+            }
+            Err(err) => {
+                tracing::error!(board_id = %board_id, error = %err, "failed to re-verify role during ws upgrade");
+                close_with_reason(&mut socket, CloseReason::Backpressure).await;
+                metrics::record_disconnect(CloseReason::Backpressure.metric_label());
+                return;
+            }
+        }
+    } else {
+        ticket.role
+    };
+
     let Some(_ip_guard) = state.ip_tracker().try_acquire(client_ip) else {
         close_with_reason(&mut socket, CloseReason::RateLimitedOrTooManyConnections).await;
         metrics::record_disconnect(CloseReason::RateLimitedOrTooManyConnections.metric_label());
@@ -191,7 +211,7 @@ async fn handle_ws_socket(
             PeerIdentity {
                 user_id: ticket.user_id,
                 display_name: ticket.display_name,
-                role: ticket.role,
+                role: current_role,
             },
         )
         .await

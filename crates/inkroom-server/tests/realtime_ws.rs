@@ -767,3 +767,132 @@ async fn ticket_origin_frame_limits_and_metrics_are_enforced(pool: PgPool) {
 
     server.shutdown().await;
 }
+
+#[sqlx::test(migrator = "inkroom_store::MIGRATOR")]
+async fn live_membership_downgrade_and_revocation_propagate_to_connected_ws(pool: PgPool) {
+    let server = LiveServer::start(pool, RoomConfig::default(), Duration::from_secs(30), 20).await;
+    let alice = token_for("clerk_acl_alice", "Alice");
+    let bob = token_for("clerk_acl_bob", "Bob");
+    let bob_id = server.provision_user(&bob).await;
+    let board_id = server.create_board(&alice, "Live ACL").await;
+    server.add_member(&alice, board_id, bob_id, "editor").await;
+
+    let t_a = server.issue_ticket(&alice, board_id, Some(TEST_AZP)).await;
+    let t_b = server.issue_ticket(&bob, board_id, Some(TEST_AZP)).await;
+    let mut ws_a = server.connect_ws(board_id, &t_a, Some(TEST_AZP)).await;
+    let mut ws_b = server.connect_ws(board_id, &t_b, Some(TEST_AZP)).await;
+
+    let doc_a = Doc::new();
+    let doc_b = Doc::with_options(Options {
+        client_id: ClientID::new(901),
+        ..Options::default()
+    });
+    sync_client_step(&mut ws_a, &doc_a, DEFAULT_MAX_FRAME_BYTES).await;
+    sync_client_step(&mut ws_b, &doc_b, DEFAULT_MAX_FRAME_BYTES).await;
+
+    // 1. Downgrade Bob editor -> viewer via REST PUT /members/{userId}.
+    server.add_member(&alice, board_id, bob_id, "viewer").await;
+
+    let mut saw_role_changed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !saw_role_changed && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(WsMsg::Binary(raw)))) =
+            tokio::time::timeout(Duration::from_millis(200), ws_b.next()).await
+            && let Ok(Frame::Control(ctrl)) = Frame::decode(&raw, DEFAULT_MAX_FRAME_BYTES)
+            && ctrl.code == ControlCode::RoleChanged
+        {
+            saw_role_changed = true;
+        }
+    }
+    assert!(
+        saw_role_changed,
+        "expected CONTROL role_changed on downgrade"
+    );
+
+    // Forged write after live downgrade must be dropped and answered with CONTROL read_only.
+    {
+        let objects = doc_b.get_or_insert_map("objects");
+        let mut txn = doc_b.transact_mut();
+        objects.insert(&mut txn, "after_downgrade", "forbidden");
+    }
+    let forged = doc_b
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    ws_b.send(WsMsg::Binary(encode_raw_yjs_frame(
+        FrameType::Update,
+        &forged,
+    )))
+    .await
+    .unwrap();
+
+    let mut saw_read_only = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !saw_read_only && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(Ok(WsMsg::Binary(raw)))) =
+            tokio::time::timeout(Duration::from_millis(200), ws_b.next()).await
+            && let Ok(Frame::Control(ctrl)) = Frame::decode(&raw, DEFAULT_MAX_FRAME_BYTES)
+            && ctrl.code == ControlCode::ReadOnly
+        {
+            saw_read_only = true;
+        }
+    }
+    assert!(
+        saw_read_only,
+        "expected CONTROL read_only for downgraded viewer"
+    );
+
+    // Owner Alice must not receive the forged update.
+    while let Ok(Some(Ok(WsMsg::Binary(raw)))) =
+        tokio::time::timeout(Duration::from_millis(120), ws_a.next()).await
+    {
+        if let Ok(Frame::Update(_)) = Frame::decode(&raw, DEFAULT_MAX_FRAME_BYTES) {
+            panic!("downgraded viewer update leaked to owner");
+        }
+    }
+
+    // 2. Revoke Bob via REST DELETE /members/{userId} -> closes with 4403 within 2 s.
+    let del_res = server
+        .http_client
+        .delete(format!(
+            "{}/api/v1/boards/{board_id}/members/{bob_id}",
+            server.base_http()
+        ))
+        .bearer_auth(&alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_res.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let close_code = tokio::time::timeout(Duration::from_secs(2), async {
+        LiveServer::expect_close_code(&mut ws_b).await
+    })
+    .await
+    .expect("revoked socket closes within 2 s");
+    assert_eq!(close_code, 4403);
+
+    // Stale ticket issued before revocation cannot bypass upgraded check either.
+    let carol = token_for("clerk_acl_carol", "Carol");
+    let carol_id = server.provision_user(&carol).await;
+    server
+        .add_member(&alice, board_id, carol_id, "viewer")
+        .await;
+    let carol_ticket = server.issue_ticket(&carol, board_id, Some(TEST_AZP)).await;
+    let del_carol = server
+        .http_client
+        .delete(format!(
+            "{}/api/v1/boards/{board_id}/members/{carol_id}",
+            server.base_http()
+        ))
+        .bearer_auth(&alice)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_carol.status(), reqwest::StatusCode::NO_CONTENT);
+
+    let mut ws_carol = server
+        .connect_ws(board_id, &carol_ticket, Some(TEST_AZP))
+        .await;
+    assert_eq!(LiveServer::expect_close_code(&mut ws_carol).await, 4403);
+
+    server.shutdown().await;
+}

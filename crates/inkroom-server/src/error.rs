@@ -350,7 +350,11 @@ pub async fn normalize_problem_responses(req: Request, next: Next) -> Response {
 
 fn preserve_response_headers(src: &Response<Body>, dst: &mut Response<Body>) {
     for (name, value) in src.headers() {
-        if name != header::CONTENT_TYPE && name != header::CONTENT_LENGTH {
+        if name != header::CONTENT_TYPE
+            && name != header::CONTENT_LENGTH
+            && name != header::CONTENT_ENCODING
+            && name != header::TRANSFER_ENCODING
+        {
             dst.headers_mut().insert(name.clone(), value.clone());
         }
     }
@@ -397,5 +401,39 @@ mod tests {
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains("\"code\":\"internal\""));
         assert!(!text.contains("secret_value"));
+    }
+
+    #[tokio::test]
+    async fn normalize_problem_responses_strips_stale_content_encoding_from_compressed_errors() {
+        use axum::{Router, middleware, routing::get};
+        use tower::ServiceExt;
+        use tower_http::compression::CompressionLayer;
+
+        async fn fail_handler() -> AppError {
+            AppError::new(
+                ErrorCode::PlanLimitReached,
+                "You've reached the 3-board limit on the Free plan.",
+            )
+        }
+
+        let app = Router::new()
+            .route("/fail", get(fail_handler))
+            .layer(CompressionLayer::new())
+            .layer(middleware::from_fn(normalize_problem_responses));
+
+        let req = axum::http::Request::builder()
+            .uri("/fail")
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Body::empty())
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::PAYMENT_REQUIRED);
+        assert!(
+            res.headers().get(header::CONTENT_ENCODING).is_none(),
+            "rebuilt uncompressed problem+json must not retain stale Content-Encoding"
+        );
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "plan_limit_reached");
     }
 }

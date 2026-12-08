@@ -250,10 +250,11 @@ test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
         const snapB = await getCanvasSnapshot(peerB.page);
         expect(snapA.length).toBeGreaterThan(100);
         expect(snapA).toBe(snapB);
-      }).toPass({ timeout: 3000 });
+      }).toPass({ timeout: 8000 });
     } finally {
       await peerA.context.close();
       await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
     }
   });
 
@@ -318,16 +319,126 @@ test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
       await peerA.page.keyboard.press("Escape");
       await peerB.page.keyboard.press("Escape");
 
-      // Both canvases must converge to the exact same rendered state
+      // Both canvases must converge to the exact same rendered state once idle cursors fade
       await expect(async () => {
         const snapA = await getCanvasSnapshot(peerA.page);
         const snapB = await getCanvasSnapshot(peerB.page);
         expect(snapA.length).toBeGreaterThan(100);
         expect(snapA).toBe(snapB);
-      }).toPass({ timeout: 4000 });
+      }).toPass({ timeout: 8000 });
     } finally {
       await peerA.context.close();
       await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
+    }
+  });
+
+  test("Phase 10 Gate: live presence, <100ms cursor E2E latency, selection outline, live-region, and leave", async ({
+    browser,
+  }) => {
+    const boardId = await createSharedBoard("E2E Phase 10 Presence");
+    const peerA = await openUserContext(browser, harness, {
+      id: userAId,
+      name: "Alice",
+      jwt: jwtA,
+    });
+    const peerB = await openUserContext(browser, harness, { id: userBId, name: "Bob", jwt: jwtB });
+
+    try {
+      let measureStartedAt = 0;
+      const cursorLatenciesMs: number[] = [];
+
+      peerB.page.on("websocket", (ws) => {
+        ws.on("framereceived", ({ payload }) => {
+          if (
+            payload instanceof Uint8Array &&
+            payload[0] === 0x11 &&
+            (payload[1] ?? 0) > 0 &&
+            measureStartedAt > 0
+          ) {
+            cursorLatenciesMs.push(performance.now() - measureStartedAt);
+          }
+        });
+      });
+
+      // Alice joins first, then Bob joins so live-region announcement on Alice is deterministic.
+      await peerA.page.goto(`/b/${boardId}`);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+
+      await peerB.page.goto(`/b/${boardId}`);
+      await expect(peerB.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+
+      await expect(peerA.page.getByTestId("presence-avatar-stack")).toBeVisible();
+      await expect(peerA.page.getByLabel("2 collaborators")).toBeVisible();
+      await expect(peerB.page.getByLabel("2 collaborators")).toBeVisible();
+      await expect(peerA.page.getByRole("status")).toHaveText("Bob joined.");
+
+      const boxA = await peerA.page.getByLabel("Interactive whiteboard canvas").boundingBox();
+      expect(boxA).not.toBeNull();
+      if (boxA === null) return;
+      const cx = boxA.x + boxA.width / 2;
+      const cy = boxA.y + boxA.height / 2;
+
+      const snapBeforeCursor = await getCanvasSnapshot(peerB.page);
+
+      // Move Alice's pointer to render remote cursor on Bob and measure localhost E2E latency
+      measureStartedAt = performance.now();
+      await peerA.page.mouse.move(cx - 80, cy - 60);
+      await expect(() => {
+        expect(cursorLatenciesMs.length).toBeGreaterThanOrEqual(1);
+      }).toPass({ timeout: 2000 });
+      expect(Math.min(...cursorLatenciesMs)).toBeLessThan(100);
+
+      await expect(async () => {
+        const snapWithCursor = await getCanvasSnapshot(peerB.page);
+        expect(snapWithCursor).not.toBe(snapBeforeCursor);
+      }).toPass({ timeout: 2000 });
+
+      // Alice draws a rectangle and selects it -> Bob renders remote selection outline + name tag
+      await peerA.page.keyboard.press("r");
+      await peerA.page.mouse.move(cx - 50, cy - 40);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx + 50, cy + 40, { steps: 3 });
+      await peerA.page.mouse.up();
+
+      await peerA.page.keyboard.press("v");
+      await peerA.page.mouse.click(cx - 20, cy - 40);
+      await expect(peerA.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible();
+
+      // Wait for Bob to receive the shape and Alice's selection outline, then compare after Alice deselects
+      await expect(
+        peerB.page.getByText("Pick a tool and start drawing. Press ? for shortcuts."),
+      ).toBeHidden({ timeout: 2000 });
+      await peerB.page.waitForTimeout(120);
+      const snapWithRemoteSelection = await getCanvasSnapshot(peerB.page);
+
+      await peerA.page.keyboard.press("Escape");
+      await expect(async () => {
+        const snapAfterDeselect = await getCanvasSnapshot(peerB.page);
+        expect(snapAfterDeselect).not.toBe(snapWithRemoteSelection);
+      }).toPass({ timeout: 2000 });
+
+      // Move Bob's cursor onto Alice's canvas, then close Bob -> avatar stack, live region, and cursor clear
+      const snapAliceBeforeBobCursor = await getCanvasSnapshot(peerA.page);
+      await peerB.page.mouse.move(cx + 40, cy + 30);
+      let snapAliceWithBobCursor = snapAliceBeforeBobCursor;
+      await expect(async () => {
+        snapAliceWithBobCursor = await getCanvasSnapshot(peerA.page);
+        expect(snapAliceWithBobCursor).not.toBe(snapAliceBeforeBobCursor);
+      }).toPass({ timeout: 2000 });
+
+      await peerB.context.close();
+
+      await expect(peerA.page.getByLabel("1 collaborators")).toBeVisible({ timeout: 3000 });
+      await expect(peerA.page.getByRole("status")).toHaveText("Bob left.");
+      await expect(async () => {
+        const snapAliceAfterLeave = await getCanvasSnapshot(peerA.page);
+        expect(snapAliceAfterLeave).not.toBe(snapAliceWithBobCursor);
+      }).toPass({ timeout: 2000 });
+    } finally {
+      await peerA.context.close();
+      await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
     }
   });
 
@@ -387,6 +498,7 @@ test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
     } finally {
       await peerA.context.close();
       await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
     }
   });
 });

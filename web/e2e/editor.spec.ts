@@ -110,6 +110,32 @@ async function setupEditorSession(page: Page): Promise<string[]> {
     const url = new URL(request.url());
     apiRequests.push(request.url());
 
+    if (request.method() === "GET" && url.pathname === "/api/v1/me") {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          id: SAMPLE_USER_ID,
+          displayName: "Ada Lovelace",
+          avatarUrl: null,
+          plan: "free",
+          boardCount: 1,
+          limits: {
+            tier: "free",
+            maxBoards: 3,
+            maxCollaboratorsPerBoard: 3,
+            maxObjectsPerBoard: 2000,
+            maxDocBytes: 1_000_000,
+            exportFormats: ["png", "svg"],
+            versionHistoryDays: null,
+            workspacesEnabled: false,
+            configurable: false,
+          },
+        }),
+      });
+      return;
+    }
+
     if (request.method() === "GET" && url.pathname === `/api/v1/boards/${SAMPLE_BOARD_ID}`) {
       await route.fulfill({
         status: 200,

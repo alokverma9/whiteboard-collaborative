@@ -14,6 +14,7 @@ export interface RealtimeTestHarness {
   readonly mintToken: (sub: string, name: string) => string;
   readonly provisionUser: (jwt: string) => Promise<ProvisionedUser>;
   readonly createBoard: (jwt: string, title: string) => Promise<CreatedBoard>;
+  readonly deleteBoard: (jwt: string, boardId: string) => Promise<void>;
   readonly addBoardMember: (
     ownerJwt: string,
     boardId: string,

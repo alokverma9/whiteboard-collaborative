@@ -13,8 +13,9 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use inkroom_core::ids::BoardId;
 use inkroom_realtime::{
+    presence::PRESENCE_COLORS,
     protocol::{
-        ControlCode, Frame, FrameType, decode_yjs_state_vector, decode_yjs_update,
+        ControlCode, Frame, FrameType, PresenceLocal, decode_yjs_state_vector, decode_yjs_update,
         encode_raw_yjs_frame,
     },
     room::{RoomConfig, RoomRegistry},
@@ -688,4 +689,108 @@ async fn wait_for_server_barrier(ws: &mut WsConn, max_frame_bytes: usize) {
     })
     .await
     .unwrap();
+}
+
+#[sqlx::test(migrator = "inkroom_store::MIGRATOR")]
+async fn presence_broadcasts_over_ws_and_leaves_zero_rows_in_db(pool: PgPool) {
+    let _guard = test_serial_guard().await;
+    let blob_dir = TempBlobDir::new("presence-zero-db");
+    let alice_jwt = token_for("clerk_p10_alice", "Alice");
+    let bob_jwt = token_for("clerk_p10_bob", "Bob");
+
+    let cfg = RoomConfig {
+        presence_tick: Duration::from_millis(25),
+        flush_interval: Duration::from_millis(40),
+        idle_timeout: Duration::from_millis(80),
+        ..RoomConfig::default()
+    };
+
+    let srv = PersistedServer::start(pool.clone(), &blob_dir.url(), cfg.clone()).await;
+    let board_id = srv
+        .create_board(&alice_jwt, "Presence Ephemeral Board")
+        .await;
+    srv.invite_editor(&alice_jwt, board_id, &bob_jwt).await;
+
+    let mut ws_bob = srv.connect_ws(&bob_jwt, board_id).await;
+    sync_with_server(&mut ws_bob, &Doc::new(), cfg.max_frame_bytes).await;
+
+    let mut ws_alice = srv.connect_ws(&alice_jwt, board_id).await;
+    sync_with_server(&mut ws_alice, &Doc::new(), cfg.max_frame_bytes).await;
+
+    let local_frame = Frame::PresenceLocal(PresenceLocal {
+        client_seq: 1,
+        x: 123.5,
+        y: 456.25,
+        tool: 2,
+        selection_hash: 0x1234_5678,
+    })
+    .encode(cfg.max_frame_bytes)
+    .unwrap();
+    ws_alice.send(WsMsg::Binary(local_frame)).await.unwrap();
+
+    let mut alice_conn_id = None;
+    let mut saw_cursor = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && (alice_conn_id.is_none() || !saw_cursor) {
+        if let Ok(Some(Ok(WsMsg::Binary(bytes)))) =
+            tokio::time::timeout(Duration::from_millis(300), ws_bob.next()).await
+            && let Ok(Frame::PresenceBatch(batch)) = Frame::decode(&bytes, cfg.max_frame_bytes)
+        {
+            for j in &batch.joins {
+                if j.name == "Alice" {
+                    assert!(PRESENCE_COLORS.contains(&j.color.as_str()));
+                    alice_conn_id = Some(j.conn_id);
+                }
+            }
+            for c in &batch.cursors {
+                if Some(c.conn_id) == alice_conn_id || (c.x - 123.5).abs() < f32::EPSILON {
+                    assert!((c.x - 123.5).abs() < f32::EPSILON);
+                    assert!((c.y - 456.25).abs() < f32::EPSILON);
+                    assert_eq!(c.tool, 2);
+                    assert_eq!(c.selection_hash, 0x1234_5678);
+                    saw_cursor = true;
+                }
+            }
+        }
+    }
+    let alice_cid = alice_conn_id.expect("Bob observed Alice join");
+    assert!(saw_cursor, "Bob observed Alice cursor");
+
+    let _ = ws_alice.close(None).await;
+    let mut saw_leave = false;
+    let leave_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < leave_deadline && !saw_leave {
+        if let Ok(Some(Ok(WsMsg::Binary(bytes)))) =
+            tokio::time::timeout(Duration::from_millis(300), ws_bob.next()).await
+            && let Ok(Frame::PresenceBatch(batch)) = Frame::decode(&bytes, cfg.max_frame_bytes)
+            && batch.leaves.contains(&alice_cid)
+        {
+            saw_leave = true;
+        }
+    }
+    assert!(saw_leave, "Bob observed Alice leave");
+
+    let _ = ws_bob.close(None).await;
+    srv.graceful_shutdown().await;
+
+    let update_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM board_updates WHERE board_id = $1")
+            .bind(board_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let snapshot_key: Option<String> =
+        sqlx::query_scalar("SELECT snapshot_key FROM boards WHERE id = $1")
+            .bind(board_id.as_uuid())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        update_rows, 0,
+        "presence must never persist board_updates rows"
+    );
+    assert!(
+        snapshot_key.is_none(),
+        "presence must never create board snapshots"
+    );
 }

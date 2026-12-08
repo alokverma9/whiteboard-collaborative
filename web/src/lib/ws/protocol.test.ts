@@ -7,6 +7,7 @@ import {
   MAX_LIVE_STROKE_POINTS,
   decodeFrame,
   encodeLiveStroke,
+  encodePresenceLocal,
   encodeSyncStep1,
   encodeSyncStep2,
   encodeUpdate,
@@ -153,14 +154,53 @@ describe("ws binary protocol codec", () => {
     ).toBeNull();
   });
 
-  it("decodes PRESENCE_BATCH binary payloads without throwing on trailing/truncated bytes", () => {
+  it("decodes PRESENCE_BATCH binary payloads and round-trips PRESENCE_LOCAL", () => {
+    const localFrame = encodePresenceLocal({
+      clientSeq: 300,
+      x: 120.5,
+      y: -45.25,
+      tool: 3,
+      selectionHash: 0xdead_beef,
+    });
+    expect(localFrame).not.toBeNull();
+    if (localFrame) {
+      expect(localFrame[0]).toBe(FrameType.PresenceLocal);
+      const view = new DataView(localFrame.buffer);
+      // 1 byte opcode + 2 bytes varuint(300) = offset 3
+      expect(localFrame[1]).toBe(0xac);
+      expect(localFrame[2]).toBe(0x02);
+      expect(view.getFloat32(3, false)).toBeCloseTo(120.5);
+      expect(view.getFloat32(7, false)).toBeCloseTo(-45.25);
+      expect(localFrame[11]).toBe(3);
+      expect(view.getUint32(12, false)).toBe(0xdead_beef);
+    }
+
+    expect(
+      encodePresenceLocal({
+        clientSeq: 1,
+        x: Number.NaN,
+        y: 0,
+        tool: 0,
+        selectionHash: 0,
+      }),
+    ).toBeNull();
+    expect(
+      encodePresenceLocal({
+        clientSeq: -1,
+        x: 0,
+        y: 0,
+        tool: 0,
+        selectionHash: 0,
+      }),
+    ).toBeNull();
+
     // 1 cursor, 1 join, 1 leave
     const nameBytes = new TextEncoder().encode("Ada");
     const colorBytes = new TextEncoder().encode("#3e63dd");
     const buf = new Uint8Array(
       1 + // opcode
         1 + // cursorCount = 1
-        (4 + 4 + 4 + 1) + // cursor
+        (4 + 4 + 4 + 1 + 4) + // cursor (including selectionHash)
         1 + // joinCount = 1
         (4 + 16 + 1 + nameBytes.length + 1 + colorBytes.length) + // join
         1 + // leaveCount = 1
@@ -177,6 +217,8 @@ describe("ws binary protocol codec", () => {
     view.setFloat32(off, 200, false);
     off += 4;
     buf[off++] = 2;
+    view.setUint32(off, 0x1234_5678, false);
+    off += 4;
     buf[off++] = 1;
     view.setUint32(off, 8, false);
     off += 4;
@@ -194,7 +236,7 @@ describe("ws binary protocol codec", () => {
     expect(decoded).toEqual({
       type: FrameType.PresenceBatch,
       batch: {
-        cursors: [{ connId: 7, x: 100, y: 200, tool: 2 }],
+        cursors: [{ connId: 7, x: 100, y: 200, tool: 2, selectionHash: 0x1234_5678 }],
         joins: [
           {
             connId: 8,

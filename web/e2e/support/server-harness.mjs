@@ -203,6 +203,16 @@ export async function startRealtimeTestHarness({
     return await res.json();
   }
 
+  async function deleteBoard(jwt, boardId) {
+    const res = await fetch(`${httpBaseUrl}/api/v1/boards/${boardId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${jwt}` },
+    });
+    if (!res.ok && res.status !== 404) {
+      throw new Error(`DELETE /api/v1/boards/${boardId} failed (${String(res.status)})`);
+    }
+  }
+
   async function addBoardMember(ownerJwt, boardId, userId, role) {
     const res = await fetch(`${httpBaseUrl}/api/v1/boards/${boardId}/members/${userId}`, {
       method: "PUT",
@@ -225,6 +235,7 @@ export async function startRealtimeTestHarness({
     mintToken,
     provisionUser,
     createBoard,
+    deleteBoard,
     addBoardMember,
     killServer,
     restartServer: startServer,

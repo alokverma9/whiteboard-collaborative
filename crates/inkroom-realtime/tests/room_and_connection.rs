@@ -15,7 +15,7 @@ use inkroom_core::{
 };
 use inkroom_realtime::{
     connection::{WsMessage, run_connection},
-    protocol::{ControlCode, Frame, FrameType, encode_raw_yjs_frame},
+    protocol::{ControlCode, Frame, FrameType, PresenceLocal, encode_raw_yjs_frame},
     queues::CloseReason,
     room::{JoinError, PeerIdentity, RoomConfig, RoomRegistry},
 };
@@ -1384,4 +1384,267 @@ async fn compaction_triggers_on_tail_bytes_threshold() {
     .await
     .unwrap();
     assert_eq!(persistence.snapshots.lock().unwrap()[0].object_count, 1);
+}
+
+async fn join_peer_with_ws(
+    registry: &Arc<RoomRegistry>,
+    board_id: BoardId,
+    user_id: UserId,
+    name: &str,
+    role: Role,
+    cfg: &RoomConfig,
+) -> (
+    u32,
+    mpsc::Sender<WsMessage>,
+    mpsc::Receiver<WsMessage>,
+    tokio::task::JoinHandle<CloseReason>,
+) {
+    let sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id,
+                display_name: name.to_owned(),
+                role,
+            },
+        )
+        .await
+        .unwrap();
+    let conn_id = sub.conn_id;
+    let (sink, stream, in_tx, out_rx) = memory_ws_pair();
+    let task = tokio::spawn(run_connection(sink, stream, sub, cfg.clone()));
+    (conn_id, in_tx, out_rx, task)
+}
+
+async fn recv_presence_until<F>(
+    out_rx: &mut mpsc::Receiver<WsMessage>,
+    max_frame_bytes: usize,
+    mut predicate: F,
+) -> bool
+where
+    F: FnMut(&inkroom_realtime::protocol::PresenceBatch) -> bool,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(WsMessage::Binary(bytes))) =
+            tokio::time::timeout(Duration::from_millis(300), out_rx.recv()).await
+            && let Ok(Frame::PresenceBatch(batch)) = Frame::decode(&bytes, max_frame_bytes)
+            && predicate(&batch)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn presence_coalesces_20hz_broadcasts_join_cursor_selection_leave_and_never_persists() {
+    use inkroom_realtime::presence::presence_color_for_user;
+
+    let board_id = BoardId::new_v7();
+    let persistence = Arc::new(RecordingPersistence::new(board_id));
+    let cfg = RoomConfig {
+        presence_tick: Duration::from_millis(25),
+        flush_interval: Duration::from_millis(40),
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::with_persistence(cfg.clone(), Arc::clone(&persistence) as _);
+
+    let alice_id = UserId::new_v7();
+    let bob_id = UserId::new_v7();
+    let carol_id = UserId::new_v7();
+
+    let (alice_conn, in_a, mut out_a, conn_a) =
+        join_peer_with_ws(&registry, board_id, alice_id, "Alice", Role::Editor, &cfg).await;
+    let (bob_conn, in_b, mut out_b, conn_b) =
+        join_peer_with_ws(&registry, board_id, bob_id, "Bob", Role::Viewer, &cfg).await;
+
+    // Alice sends 5 rapid cursor updates in one tick; only the latest should reach Bob.
+    for seq in 1_u16..=5 {
+        let frame = Frame::PresenceLocal(PresenceLocal {
+            client_seq: u64::from(seq),
+            x: f32::from(seq) * 10.0,
+            y: f32::from(seq) * 20.0,
+            tool: 2,
+            selection_hash: if seq == 5 { 0xdead_beef } else { 1 },
+        })
+        .encode(cfg.max_frame_bytes)
+        .unwrap();
+        in_a.send(WsMessage::Binary(frame)).await.unwrap();
+    }
+
+    let mut saw_join = false;
+    let mut saw_cursor = false;
+    assert!(
+        recv_presence_until(&mut out_b, cfg.max_frame_bytes, |batch| {
+            for j in &batch.joins {
+                assert_ne!(j.conn_id, bob_conn);
+                if j.conn_id == alice_conn {
+                    assert_eq!(j.user_id, alice_id);
+                    assert_eq!(j.name, "Alice");
+                    assert_eq!(j.color, presence_color_for_user(alice_id));
+                    saw_join = true;
+                }
+            }
+            for c in &batch.cursors {
+                assert_ne!(c.conn_id, bob_conn);
+                if c.conn_id == alice_conn && (c.x - 50.0).abs() < f32::EPSILON {
+                    assert!((c.y - 100.0).abs() < f32::EPSILON);
+                    assert_eq!(c.tool, 2);
+                    assert_eq!(c.selection_hash, 0xdead_beef);
+                    saw_cursor = true;
+                }
+            }
+            saw_join && saw_cursor
+        })
+        .await
+    );
+
+    // Carol joins later -> receives initial presence snapshot containing Alice and Bob.
+    let (_carol_conn, in_c, mut out_c, conn_c) =
+        join_peer_with_ws(&registry, board_id, carol_id, "Carol", Role::Editor, &cfg).await;
+
+    let (mut snap_a, mut snap_b, mut snap_cursor) = (false, false, false);
+    assert!(
+        recv_presence_until(&mut out_c, cfg.max_frame_bytes, |batch| {
+            snap_a |= batch.joins.iter().any(|j| j.conn_id == alice_conn);
+            snap_b |= batch.joins.iter().any(|j| j.conn_id == bob_conn);
+            snap_cursor |= batch
+                .cursors
+                .iter()
+                .any(|c| c.conn_id == alice_conn && (c.x - 50.0).abs() < f32::EPSILON);
+            snap_a && snap_b && snap_cursor
+        })
+        .await
+    );
+
+    // Bob disconnects -> Alice receives leave event for bob_conn.
+    in_b.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(conn_b.await.unwrap(), CloseReason::Normal);
+
+    assert!(
+        recv_presence_until(&mut out_a, cfg.max_frame_bytes, |batch| {
+            batch.leaves.contains(&bob_conn)
+        })
+        .await
+    );
+
+    // Presence activity must never trigger persistence writes.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(persistence.appended.lock().unwrap().is_empty());
+    assert!(persistence.snapshots.lock().unwrap().is_empty());
+
+    in_a.send(WsMessage::Close(None)).await.unwrap();
+    in_c.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(conn_a.await.unwrap(), CloseReason::Normal);
+    assert_eq!(conn_c.await.unwrap(), CloseReason::Normal);
+}
+
+#[tokio::test]
+async fn presence_lossy_queue_drops_under_load_without_affecting_doc_updates() {
+    let cfg = RoomConfig {
+        presence_tick: Duration::from_millis(5),
+        lossy_queue_cap: 4,
+        reliable_queue_cap: 64,
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+
+    let (_alice, in_a, _out_a, conn_a) = join_peer_with_ws(
+        &registry,
+        board_id,
+        UserId::new_v7(),
+        "Alice",
+        Role::Editor,
+        &cfg,
+    )
+    .await;
+    let (_fast, in_f, mut out_f, conn_f) = join_peer_with_ws(
+        &registry,
+        board_id,
+        UserId::new_v7(),
+        "Fast",
+        Role::Editor,
+        &cfg,
+    )
+    .await;
+
+    // Slow-lossy subscriber leaves its lossy queue undrained while receiving all reliable updates.
+    let mut lagging_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "LaggingLossy".to_owned(),
+                role: Role::Viewer,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = out_f.recv().await.unwrap();
+
+    for round in 1_u16..=25 {
+        let p_frame = Frame::PresenceLocal(PresenceLocal {
+            client_seq: u64::from(round),
+            x: f32::from(round),
+            y: f32::from(round * 2),
+            tool: 1,
+            selection_hash: 0,
+        })
+        .encode(cfg.max_frame_bytes)
+        .unwrap();
+        in_a.send(WsMessage::Binary(p_frame)).await.unwrap();
+
+        if round <= 10 {
+            let upd = make_object_insert_v1(&format!("obj-{round}"));
+            let raw = encode_raw_yjs_frame(FrameType::Update, &upd);
+            in_a.send(WsMessage::Binary(raw)).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(8)).await;
+    }
+
+    let mut fast_updates = 0_usize;
+    let fast_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while fast_updates < 10 && tokio::time::Instant::now() < fast_deadline {
+        if let Ok(Some(WsMessage::Binary(bytes))) =
+            tokio::time::timeout(Duration::from_millis(300), out_f.recv()).await
+            && matches!(
+                Frame::decode(&bytes, cfg.max_frame_bytes),
+                Ok(Frame::Update(_))
+            )
+        {
+            fast_updates += 1;
+        }
+    }
+    assert_eq!(fast_updates, 10);
+
+    // Lossy overflow never disconnects a peer and caps queued presence frames at 4.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), lagging_sub.disconnect.wait())
+            .await
+            .is_err()
+    );
+    lagging_sub.lossy_queue.close();
+    let mut lossy_count = 0_usize;
+    while lagging_sub.lossy_queue.pop().await.is_some() {
+        lossy_count += 1;
+    }
+    assert!(lossy_count <= 4);
+
+    let mut lagging_updates = 0_usize;
+    while let Ok(frame_bytes) = lagging_sub.reliable_rx.try_recv() {
+        if matches!(
+            Frame::decode(&frame_bytes, cfg.max_frame_bytes),
+            Ok(Frame::Update(_))
+        ) {
+            lagging_updates += 1;
+        }
+    }
+    assert_eq!(lagging_updates, 10);
+
+    in_a.send(WsMessage::Close(None)).await.unwrap();
+    in_f.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(conn_a.await.unwrap(), CloseReason::Normal);
+    assert_eq!(conn_f.await.unwrap(), CloseReason::Normal);
 }

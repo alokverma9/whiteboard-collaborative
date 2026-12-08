@@ -276,4 +276,185 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
     expect(ctrlRef.current?.getObjects().map((o) => o.id)).toEqual(["remote-shape"]);
   });
+
+  it("renders presence AvatarStack, announces joins/leaves in live region, and sends throttled PRESENCE_LOCAL", async () => {
+    function buildPresenceBatchFrame(opts: {
+      joins?: readonly { connId: number; name: string; color: string }[];
+      leaves?: readonly number[];
+    }): Uint8Array {
+      const joins = opts.joins ?? [];
+      const leaves = opts.leaves ?? [];
+      const enc = new TextEncoder();
+      const parts: number[] = [FrameType.PresenceBatch, 0, joins.length];
+      for (const j of joins) {
+        parts.push(
+          (j.connId >>> 24) & 0xff,
+          (j.connId >>> 16) & 0xff,
+          (j.connId >>> 8) & 0xff,
+          j.connId & 0xff,
+        );
+        for (let i = 0; i < 16; i += 1) parts.push(i === 15 ? j.connId & 0xff : 0x11);
+        const nb = enc.encode(j.name);
+        parts.push(nb.length, ...nb);
+        const cb = enc.encode(j.color);
+        parts.push(cb.length, ...cb);
+      }
+      parts.push(leaves.length);
+      for (const id of leaves) {
+        parts.push((id >>> 24) & 0xff, (id >>> 16) & 0xff, (id >>> 8) & 0xff, id & 0xff);
+      }
+      return new Uint8Array(parts);
+    }
+
+    let activeSocket: {
+      readyState: number;
+      binaryType: string;
+      onopen: ((ev: Event) => void) | null;
+      onmessage: ((ev: MessageEvent) => void) | null;
+      onerror: ((ev: Event) => void) | null;
+      onclose: ((ev: CloseEvent) => void) | null;
+      sent: Uint8Array[];
+      send: (data: string | Blob | BufferSource) => void;
+      close: () => void;
+    } | null = null;
+
+    const apiClient: ApiClient = {
+      getPlans: () => Promise.resolve({ plans: [] }),
+      getMe: () =>
+        Promise.resolve({
+          id: "01930000-0000-7000-8000-0000000000aa",
+          displayName: "Ada Lovelace",
+          avatarUrl: null,
+          plan: "free",
+          boardCount: 1,
+          limits: {
+            tier: "free",
+            maxBoards: 3,
+            maxCollaboratorsPerBoard: 3,
+            maxObjectsPerBoard: 2000,
+            maxDocBytes: 1_000_000,
+            exportFormats: ["png", "svg"],
+            versionHistoryDays: null,
+            workspacesEnabled: false,
+            configurable: false,
+          },
+        }),
+      listBoards: () => Promise.resolve({ items: [], nextCursor: null }),
+      getBoard: (id) =>
+        Promise.resolve({
+          id,
+          title: "Presence Board",
+          visibility: "private",
+          ownerId: "01930000-0000-7000-8000-0000000000aa",
+          workspaceId: null,
+          myRole: "editor",
+          objectCount: 0,
+          updatedAt: "2026-12-08T00:00:00Z",
+          createdAt: "2026-12-08T00:00:00Z",
+        }),
+      createBoard: () => Promise.reject(new Error("unused")),
+      renameBoard: () => Promise.reject(new Error("unused")),
+      deleteBoard: () => Promise.resolve(undefined),
+      createWsTicket: () =>
+        Promise.resolve({
+          ticket: "presence-ticket",
+          expiresAt: "2026-12-08T01:00:00Z",
+          wsUrl:
+            "ws://127.0.0.1:8080/ws/boards/01930000-0000-7000-8000-000000000010?ticket=presence-ticket",
+        }),
+    };
+
+    render(
+      <ThemeProvider>
+        <TooltipProvider>
+          <ToastProvider>
+            <AuthProvider sessionOverride={SIGNED_IN}>
+              <ApiProvider client={apiClient}>
+                <MemoryRouter initialEntries={["/b/01930000-0000-7000-8000-000000000010"]}>
+                  <Routes>
+                    <Route
+                      path="/b/:id"
+                      element={
+                        <BoardEditorPage
+                          createWebSocket={() => {
+                            const sock: WebSocketLike & { sent: Uint8Array[]; readyState: number } =
+                              {
+                                readyState: 0,
+                                binaryType: "blob",
+                                onopen: null,
+                                onmessage: null,
+                                onerror: null,
+                                onclose: null,
+                                sent: [],
+                                send(data) {
+                                  if (data instanceof Uint8Array) {
+                                    sock.sent.push(new Uint8Array(data));
+                                  }
+                                },
+                                close() {
+                                  sock.readyState = 3;
+                                },
+                              };
+                            activeSocket = sock;
+                            return sock;
+                          }}
+                        />
+                      }
+                    />
+                  </Routes>
+                </MemoryRouter>
+              </ApiProvider>
+            </AuthProvider>
+          </ToastProvider>
+        </TooltipProvider>
+      </ThemeProvider>,
+    );
+
+    await waitFor(() => {
+      expect(activeSocket).not.toBeNull();
+    });
+
+    act(() => {
+      if (activeSocket === null) return;
+      activeSocket.readyState = 1;
+      activeSocket.onopen?.(new Event("open"));
+      const s1 = encodeSyncStep1(new Uint8Array([0]));
+      const s2 = encodeSyncStep2(new Uint8Array([0, 0]));
+      if (s1) activeSocket.onmessage?.({ data: s1.slice().buffer } as MessageEvent);
+      if (s2) activeSocket.onmessage?.({ data: s2.slice().buffer } as MessageEvent);
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId("presence-avatar-stack")).toBeInTheDocument();
+    });
+    expect(screen.getByLabelText("1 collaborators")).toBeInTheDocument();
+
+    // Remote peer joins -> avatar stack grows to 2 and live region announces join
+    act(() => {
+      const joinBatch = buildPresenceBatchFrame({
+        joins: [{ connId: 7, name: "Bob", color: "#3e63dd" }],
+      });
+      activeSocket?.onmessage?.({ data: joinBatch.slice().buffer } as MessageEvent);
+    });
+    expect(screen.getByLabelText("2 collaborators")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Bob joined.");
+
+    // Pointer move emits 0x10 PRESENCE_LOCAL
+    const canvas = screen.getByLabelText(EDITOR_CONTENT.canvasAriaLabel);
+    fireEvent.pointerMove(canvas, { clientX: 180, clientY: 220, pointerId: 1 });
+    await waitFor(() => {
+      const presenceFrames =
+        activeSocket?.sent.filter((b) => b.byteLength > 1 && b[0] === FrameType.PresenceLocal) ??
+        [];
+      expect(presenceFrames.length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Remote peer leaves -> avatar stack returns to 1 and live region announces leave
+    act(() => {
+      const leaveBatch = buildPresenceBatchFrame({ leaves: [7] });
+      activeSocket?.onmessage?.({ data: leaveBatch.slice().buffer } as MessageEvent);
+    });
+    expect(screen.getByLabelText("1 collaborators")).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Bob left.");
+  });
 });

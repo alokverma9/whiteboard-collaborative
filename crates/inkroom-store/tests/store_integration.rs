@@ -5,14 +5,15 @@
 use std::time::Duration;
 
 use inkroom_core::{
-    board::{BoardVisibility, CollaboratorRole, Role},
-    ids::{BoardId, UserId},
+    board::{BoardVisibility, CollaboratorRole, Role, VersionKind},
+    ids::{BoardId, UserId, VersionId},
     plans::PlanTier,
 };
 use inkroom_store::{
-    BlobStore, BoardCursor, BoardRepo, BoardScope, BoardUpdatesRepo, CreateBoard, CreateShareLink,
-    MemberRepo, PgPool, PoolConfig, RedeemShareLinkOutcome, RemoveMemberOutcome, ShareLinkRepo,
-    StoreError, UpsertUser, UserRepo, check_health, connect_pool, snapshot_key,
+    BlobStore, BoardCursor, BoardRepo, BoardScope, BoardUpdatesRepo, BoardVersionRepo, CreateBoard,
+    CreateBoardVersion, CreateShareLink, MemberRepo, PgPool, PoolConfig, RedeemShareLinkOutcome,
+    RemoveMemberOutcome, ShareLinkRepo, StoreError, UpsertUser, UserRepo, check_health,
+    connect_pool, snapshot_key, version_key,
 };
 use time::{Duration as TimeDuration, OffsetDateTime};
 
@@ -405,6 +406,7 @@ async fn rls_is_enabled_with_deny_all_on_every_application_table(pool: PgPool) {
         vec![
             "board_members",
             "board_updates",
+            "board_versions",
             "boards",
             "share_links",
             "users"
@@ -733,4 +735,117 @@ async fn board_updates_repo_appends_loads_and_compacts(pool: PgPool) {
     assert_eq!(after_state.size_bytes, 128);
     assert_eq!(after_tail.len(), 1);
     assert_eq!(after_tail[0].id, id2);
+}
+
+#[sqlx::test(migrator = "inkroom_store::MIGRATOR")]
+async fn board_versions_repo_inserts_lists_finds_and_expires(pool: PgPool) {
+    let alice = seed_user(&pool, "clerk_versions_alice", "Alice").await;
+    sqlx::query("UPDATE users SET plan = 'team' WHERE id = $1")
+        .bind(alice.id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let board = BoardRepo::create(
+        &pool,
+        CreateBoard {
+            owner_id: alice.id,
+            workspace_id: None,
+            title: "Versioned Board".to_owned(),
+            visibility: BoardVisibility::Private,
+        },
+    )
+    .await
+    .unwrap();
+
+    let blob_store = BlobStore::in_memory();
+    let v1_id = VersionId::new_v7();
+    let v1_bytes = bytes::Bytes::from_static(b"v2-checkpoint-1");
+    let v1_key = blob_store
+        .put_version(board.id, v1_id, v1_bytes.clone())
+        .await
+        .unwrap();
+    assert_eq!(v1_key, version_key(board.id, v1_id));
+
+    let v1 = BoardVersionRepo::insert(
+        &pool,
+        &CreateBoardVersion {
+            id: v1_id,
+            board_id: board.id,
+            kind: VersionKind::Manual,
+            label: Some("Initial milestone".to_owned()),
+            blob_key: v1_key.clone(),
+            size_bytes: v1_bytes.len() as i64,
+            object_count: 12,
+            created_by: Some(alice.id),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v1.kind, VersionKind::Manual);
+    assert_eq!(v1.label.as_deref(), Some("Initial milestone"));
+    assert_eq!(v1.object_count, 12);
+
+    let v2_id = VersionId::new_v7();
+    let v2_bytes = bytes::Bytes::from_static(b"v2-checkpoint-2");
+    let v2_key = blob_store
+        .put_version(board.id, v2_id, v2_bytes.clone())
+        .await
+        .unwrap();
+    let v2 = BoardVersionRepo::insert(
+        &pool,
+        &CreateBoardVersion {
+            id: v2_id,
+            board_id: board.id,
+            kind: VersionKind::Auto,
+            label: None,
+            blob_key: v2_key,
+            size_bytes: v2_bytes.len() as i64,
+            object_count: 15,
+            created_by: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    let listed = BoardVersionRepo::list_by_board(&pool, board.id, 50)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].id, v2.id);
+    assert_eq!(listed[1].id, v1.id);
+
+    let fetched = BoardVersionRepo::find_by_id(&pool, board.id, v1.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.blob_key, v1_key);
+    assert_eq!(blob_store.get_snapshot(&fetched.blob_key).await.unwrap(), v1_bytes);
+
+    // Backdate v1 beyond 30 days and verify expiration + deletion.
+    let old_ts = OffsetDateTime::now_utc() - TimeDuration::days(31);
+    sqlx::query("UPDATE board_versions SET created_at = $1 WHERE id = $2")
+        .bind(old_ts)
+        .bind(v1.id.as_uuid())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let cutoff = OffsetDateTime::now_utc() - TimeDuration::days(30);
+    let expired = BoardVersionRepo::list_expired(&pool, cutoff, 50)
+        .await
+        .unwrap();
+    assert_eq!(expired.len(), 1);
+    assert_eq!(expired[0].id, v1.id);
+
+    let deleted = BoardVersionRepo::delete_by_ids(&pool, &[v1.id])
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+
+    let remaining = BoardVersionRepo::list_by_board(&pool, board.id, 50)
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, v2.id);
 }

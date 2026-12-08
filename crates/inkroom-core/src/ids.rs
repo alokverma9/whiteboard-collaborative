@@ -95,6 +95,11 @@ define_uuid_id!(
     ShareLinkId
 );
 
+define_uuid_id!(
+    /// Unique identifier for a board version checkpoint (`board_versions.id`).
+    VersionId
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

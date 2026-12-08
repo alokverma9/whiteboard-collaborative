@@ -12,6 +12,9 @@ use crate::ids::UserId;
 /// Maximum length of a board title in Unicode scalar values (matches DB `char_length` check).
 pub const MAX_BOARD_TITLE_CHARS: usize = 120;
 
+/// Maximum length of a version label in Unicode scalar values (matches DB `char_length` check).
+pub const MAX_VERSION_LABEL_CHARS: usize = 120;
+
 /// Error returned when parsing a domain enum from a string fails.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("invalid {kind} value: {value}")]
@@ -184,9 +187,9 @@ pub enum TitleError {
     ControlCharacters,
 }
 
-/// Normalize a user-supplied board title using Unicode NFC, trim whitespace,
-/// reject control characters, and enforce `1..=120` character bounds (`S-13`).
-pub fn normalize_board_title(raw: &str) -> Result<String, TitleError> {
+/// Normalize a user-supplied label (title or version name) using Unicode NFC, trim whitespace,
+/// reject control characters, and enforce `1..=max_chars` bounds (`S-13`).
+fn normalize_label(raw: &str, max_chars: usize) -> Result<String, TitleError> {
     let normalized: String = raw.nfc().collect();
     let trimmed = normalized.trim();
     if trimmed.is_empty() {
@@ -195,12 +198,22 @@ pub fn normalize_board_title(raw: &str) -> Result<String, TitleError> {
     if trimmed.chars().any(char::is_control) {
         return Err(TitleError::ControlCharacters);
     }
-    if trimmed.chars().count() > MAX_BOARD_TITLE_CHARS {
-        return Err(TitleError::TooLong {
-            max: MAX_BOARD_TITLE_CHARS,
-        });
+    if trimmed.chars().count() > max_chars {
+        return Err(TitleError::TooLong { max: max_chars });
     }
     Ok(trimmed.to_owned())
+}
+
+/// Normalize a user-supplied board title using Unicode NFC, trim whitespace,
+/// reject control characters, and enforce `1..=120` character bounds (`S-13`).
+pub fn normalize_board_title(raw: &str) -> Result<String, TitleError> {
+    normalize_label(raw, MAX_BOARD_TITLE_CHARS)
+}
+
+/// Normalize a user-supplied version label using Unicode NFC, trim whitespace,
+/// reject control characters, and enforce `1..=120` character bounds (`S-13`).
+pub fn normalize_version_label(raw: &str) -> Result<String, TitleError> {
+    normalize_label(raw, MAX_VERSION_LABEL_CHARS)
 }
 
 impl fmt::Display for Role {
@@ -280,6 +293,59 @@ impl FromStr for BoardVisibility {
 }
 
 impl TryFrom<&str> for BoardVisibility {
+    type Error = ParseEnumError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+/// Kind of persisted board version checkpoint (`board_versions.kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionKind {
+    /// Periodic automatic checkpoint during active editing or on last disconnect.
+    Auto,
+    /// User-initiated named version checkpoint.
+    Manual,
+    /// Automatic checkpoint taken immediately before a version restore.
+    PreRestore,
+}
+
+impl VersionKind {
+    /// Canonical lowercase database/wire string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::PreRestore => "pre_restore",
+        }
+    }
+}
+
+impl fmt::Display for VersionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for VersionKind {
+    type Err = ParseEnumError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(Self::Auto),
+            "manual" => Ok(Self::Manual),
+            "pre_restore" => Ok(Self::PreRestore),
+            _ => Err(ParseEnumError {
+                kind: "version_kind",
+                value: s.to_owned(),
+            }),
+        }
+    }
+}
+
+impl TryFrom<&str> for VersionKind {
     type Error = ParseEnumError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use inkroom_core::ids::BoardId;
+use inkroom_core::ids::{BoardId, VersionId};
 use object_store::{
     ObjectStore, ObjectStoreExt, PutPayload, local::LocalFileSystem, memory::InMemory,
     path::Path as ObjectPath,
@@ -17,6 +17,12 @@ use crate::error::StoreError;
 /// `boards/{id}/snapshots/{ts}.bin`.
 pub fn snapshot_key(board_id: BoardId, ts_nanos: i128) -> String {
     format!("boards/{board_id}/snapshots/{ts_nanos}.bin")
+}
+
+/// Canonical object-store key layout for board versions (`P14-01`):
+/// `boards/{id}/versions/{version_id}.bin`.
+pub fn version_key(board_id: BoardId, version_id: VersionId) -> String {
+    format!("boards/{board_id}/versions/{version_id}.bin")
 }
 
 /// Thin wrapper over [`object_store::ObjectStore`] supporting local filesystem and in-memory backends.
@@ -92,6 +98,19 @@ impl BlobStore {
         data: Bytes,
     ) -> Result<String, StoreError> {
         let key = snapshot_key(board_id, ts_nanos);
+        self.put_blob(&key, data).await?;
+        Ok(key)
+    }
+
+    /// Store a V2 version checkpoint blob under `boards/{board_id}/versions/{version_id}.bin`
+    /// and return its key string.
+    pub async fn put_version(
+        &self,
+        board_id: BoardId,
+        version_id: VersionId,
+        data: Bytes,
+    ) -> Result<String, StoreError> {
+        let key = version_key(board_id, version_id);
         self.put_blob(&key, data).await?;
         Ok(key)
     }

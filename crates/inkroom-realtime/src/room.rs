@@ -17,14 +17,14 @@ use inkroom_core::{
     ids::{BoardId, UserId},
 };
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
 use yrs::{Doc, Options, ReadTxn, Transact, updates::encoder::Encode};
 
 use crate::{
     metrics,
     persistence::{
         LoadedRoomState, PersistenceError, RoomPersistence, build_doc_from_loaded,
-        count_doc_objects, merge_v1_updates_to_v2,
+        count_doc_objects, encode_doc_v2, merge_v1_updates_to_v2,
     },
     protocol::{
         ControlCode, ControlMessage, DEFAULT_MAX_FRAME_BYTES, Frame, FrameType,
@@ -277,16 +277,21 @@ pub struct RoomRegistry {
     rooms: Arc<Mutex<HashMap<BoardId, RegisteredRoom>>>,
     next_instance_id: Arc<AtomicU64>,
     persistence: Option<Arc<dyn RoomPersistence>>,
+    snapshot_semaphore: Arc<Semaphore>,
+    shutdown_notify: Arc<Notify>,
 }
 
 impl RoomRegistry {
     /// Create a new in-memory [`RoomRegistry`] with the supplied [`RoomConfig`].
     pub fn new(config: RoomConfig) -> Arc<Self> {
+        let concurrency = default_snapshot_concurrency();
         Arc::new(Self {
             config,
             rooms: Arc::new(Mutex::new(HashMap::new())),
             next_instance_id: Arc::new(AtomicU64::new(1)),
             persistence: None,
+            snapshot_semaphore: Arc::new(Semaphore::new(concurrency)),
+            shutdown_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -295,11 +300,14 @@ impl RoomRegistry {
         config: RoomConfig,
         persistence: Arc<dyn RoomPersistence>,
     ) -> Arc<Self> {
+        let concurrency = default_snapshot_concurrency();
         Arc::new(Self {
             config,
             rooms: Arc::new(Mutex::new(HashMap::new())),
             next_instance_id: Arc::new(AtomicU64::new(1)),
             persistence: Some(persistence),
+            snapshot_semaphore: Arc::new(Semaphore::new(concurrency)),
+            shutdown_notify: Arc::new(Notify::new()),
         })
     }
 
@@ -356,6 +364,7 @@ impl RoomRegistry {
             self.config.clone(),
             Arc::clone(self),
             self.persistence.clone(),
+            Arc::clone(&self.snapshot_semaphore),
         );
         tokio::spawn(actor.run());
 
@@ -420,7 +429,8 @@ impl RoomRegistry {
         }
     }
 
-    /// Gracefully shut down all active rooms (`CONTROL server_restarting` + `1012`).
+    /// Gracefully shut down all active rooms (`CONTROL server_restarting` + `1012`)
+    /// and wait for room persistence flushes up to `config.shutdown_flush_timeout`.
     pub async fn shutdown_all(&self) {
         let handles: Vec<RoomHandle> = {
             let guard = self
@@ -431,6 +441,22 @@ impl RoomRegistry {
         };
         for handle in handles {
             let _ = handle.send(RoomCommand::Shutdown).await;
+        }
+
+        let deadline = tokio::time::Instant::now() + self.config.shutdown_flush_timeout;
+        while self.active_rooms_count() > 0 {
+            let notified = self.shutdown_notify.notified();
+            if self.active_rooms_count() == 0 {
+                break;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                tracing::warn!(
+                    remaining_rooms = self.active_rooms_count(),
+                    timeout_secs = self.config.shutdown_flush_timeout.as_secs(),
+                    "timed out waiting for active rooms to finish shutdown flush"
+                );
+                break;
+            }
         }
     }
 
@@ -456,6 +482,8 @@ impl RoomRegistry {
         let _ = guard.remove(&board_id);
         cmd_rx.close();
         metrics::set_rooms_active(guard.len());
+        drop(guard);
+        self.shutdown_notify.notify_waiters();
         true
     }
 
@@ -471,6 +499,8 @@ impl RoomRegistry {
             let _ = guard.remove(&board_id);
         }
         metrics::set_rooms_active(guard.len());
+        drop(guard);
+        self.shutdown_notify.notify_waiters();
     }
 }
 
@@ -493,6 +523,21 @@ enum PersistJobOutcome {
         elapsed: Duration,
         result: Result<(i64, usize), PersistenceError>,
     },
+    Compaction {
+        pending_included: Vec<Bytes>,
+        pending_included_bytes: usize,
+        rows_compacted: usize,
+        bytes_compacted: usize,
+        snapshot_bytes: usize,
+        result: Result<(), PersistenceError>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoomLifecycle {
+    Active,
+    EvictingWhenClean,
+    ShuttingDown,
 }
 
 struct RoomActor {
@@ -503,6 +548,7 @@ struct RoomActor {
     config: RoomConfig,
     registry: Arc<RoomRegistry>,
     persistence: Option<Arc<dyn RoomPersistence>>,
+    snapshot_semaphore: Arc<Semaphore>,
     doc: Doc,
     plan_limits: Option<inkroom_core::plans::PlanLimits>,
     highest_persisted_update_id: i64,
@@ -515,6 +561,9 @@ struct RoomActor {
     flush_deadline: Option<tokio::time::Instant>,
     persist_retry_attempts: u32,
     persist_retry_until: Option<tokio::time::Instant>,
+    compaction_retry_attempts: u32,
+    compaction_retry_until: Option<tokio::time::Instant>,
+    lifecycle: RoomLifecycle,
     in_flight_persist: Option<tokio::task::JoinHandle<PersistJobOutcome>>,
     created_at: Instant,
     first_join_recorded: bool,
@@ -527,6 +576,7 @@ struct RoomActor {
 }
 
 impl RoomActor {
+    #[expect(clippy::too_many_arguments)]
     fn new(
         board_id: BoardId,
         instance_id: u64,
@@ -535,6 +585,7 @@ impl RoomActor {
         config: RoomConfig,
         registry: Arc<RoomRegistry>,
         persistence: Option<Arc<dyn RoomPersistence>>,
+        snapshot_semaphore: Arc<Semaphore>,
     ) -> Self {
         // Garbage collection is explicitly enabled (`skip_gc: false`) per ARCHITECTURE.md §8.
         let doc = Doc::with_options(Options {
@@ -549,6 +600,7 @@ impl RoomActor {
             config,
             registry,
             persistence,
+            snapshot_semaphore,
             doc,
             plan_limits: None,
             highest_persisted_update_id: 0,
@@ -561,6 +613,9 @@ impl RoomActor {
             flush_deadline: None,
             persist_retry_attempts: 0,
             persist_retry_until: None,
+            compaction_retry_attempts: 0,
+            compaction_retry_until: None,
+            lifecycle: RoomLifecycle::Active,
             in_flight_persist: None,
             created_at: Instant::now(),
             first_join_recorded: false,
@@ -676,14 +731,16 @@ impl RoomActor {
                 }
 
                 () = sleep_until_opt(idle_deadline), if idle_deadline.is_some() => {
-                    if self.connections.is_empty()
-                        && self.registry.try_evict(self.board_id, self.instance_id, &mut self.cmd_rx)
-                    {
+                    if self.connections.is_empty() && self.handle_idle_timeout() {
                         tracing::debug!(board_id = %self.board_id, "evicted idle room actor");
                         break;
                     }
                 }
             }
+        }
+
+        if self.lifecycle == RoomLifecycle::ShuttingDown {
+            self.flush_on_shutdown().await;
         }
 
         self.registry
@@ -730,6 +787,7 @@ impl RoomActor {
                 true
             }
             RoomCommand::Shutdown => {
+                self.lifecycle = RoomLifecycle::ShuttingDown;
                 self.broadcast_control_and_close(
                     ControlCode::ServerRestarting,
                     "Server is restarting.",
@@ -833,6 +891,7 @@ impl RoomActor {
             },
         );
         self.idle_since = None;
+        self.lifecycle = RoomLifecycle::Active;
         metrics::inc_connections_active();
         if !self.first_join_recorded {
             self.first_join_recorded = true;
@@ -1107,7 +1166,169 @@ impl RoomActor {
         }));
     }
 
-    /// Returns `true` if the room actor should exit (e.g. board deleted).
+    fn needs_compaction(&self) -> bool {
+        self.persistence.is_some()
+            && (self.tail_rows > self.config.compaction_tail_rows
+                || self.tail_bytes > self.config.compaction_tail_bytes)
+    }
+
+    fn needs_final_persist(&self) -> bool {
+        self.persistence.is_some() && (self.tail_rows > 0 || !self.pending_updates.is_empty())
+    }
+
+    fn compaction_backoff_active(&self) -> bool {
+        self.compaction_retry_until
+            .is_some_and(|until| until > tokio::time::Instant::now())
+    }
+
+    fn persist_backoff_active(&self) -> bool {
+        self.persist_retry_until
+            .is_some_and(|until| until > tokio::time::Instant::now())
+    }
+
+    fn handle_idle_timeout(&mut self) -> bool {
+        if self.in_flight_persist.is_some() {
+            return false;
+        }
+        if self.needs_final_persist() {
+            self.lifecycle = RoomLifecycle::EvictingWhenClean;
+            if !self.compaction_backoff_active() {
+                self.start_compaction();
+                return false;
+            }
+            if !self.pending_updates.is_empty() && !self.persist_backoff_active() {
+                self.start_flush();
+                return false;
+            }
+            if !self.pending_updates.is_empty() {
+                return false;
+            }
+            // Tail rows are already durable in `board_updates`; allow eviction when blob store is down.
+        }
+        self.registry
+            .try_evict(self.board_id, self.instance_id, &mut self.cmd_rx)
+    }
+
+    fn start_compaction(&mut self) {
+        let Some(persistence) = self.persistence.clone() else {
+            return;
+        };
+        if self.in_flight_persist.is_some() || self.compaction_backoff_active() {
+            return;
+        }
+
+        let snapshot_v2 = encode_doc_v2(&self.doc);
+        let snapshot_bytes = snapshot_v2.len();
+        self.estimated_doc_bytes = snapshot_bytes;
+
+        let pending_included = std::mem::take(&mut self.pending_updates);
+        let pending_included_bytes = std::mem::take(&mut self.pending_bytes);
+        self.flush_deadline = None;
+
+        let board_id = self.board_id;
+        let through_update_id = self.highest_persisted_update_id;
+        let rows_compacted = self.tail_rows;
+        let bytes_compacted = self.tail_bytes;
+        let object_count = i32::try_from(self.object_count).unwrap_or(i32::MAX);
+        let size_bytes = i64::try_from(snapshot_bytes).unwrap_or(i64::MAX);
+
+        self.in_flight_persist = Some(tokio::spawn(async move {
+            let result = persistence
+                .save_snapshot_and_compact(
+                    board_id,
+                    snapshot_v2,
+                    through_update_id,
+                    object_count,
+                    size_bytes,
+                )
+                .await;
+            PersistJobOutcome::Compaction {
+                pending_included,
+                pending_included_bytes,
+                rows_compacted,
+                bytes_compacted,
+                snapshot_bytes,
+                result,
+            }
+        }));
+    }
+
+    async fn flush_on_shutdown(&mut self) {
+        self.cmd_rx.close();
+
+        if let Some(in_flight) = self.in_flight_persist.take() {
+            let join_res = in_flight.await;
+            let _ = self.handle_persist_outcome(join_res);
+        }
+
+        let Some(persistence) = self.persistence.clone() else {
+            return;
+        };
+        if !self.needs_final_persist() {
+            return;
+        }
+
+        let _permit = self.snapshot_semaphore.acquire().await;
+        let doc = self.doc.clone();
+        let snapshot_v2 = match tokio::task::spawn_blocking(move || encode_doc_v2(&doc)).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::error!(board_id = %self.board_id, error = %err, "shutdown snapshot task panicked");
+                return;
+            }
+        };
+
+        let object_count = i32::try_from(self.object_count).unwrap_or(i32::MAX);
+        let size_bytes = i64::try_from(snapshot_v2.len()).unwrap_or(i64::MAX);
+        let snapshot_len = snapshot_v2.len();
+
+        match persistence
+            .save_snapshot_and_compact(
+                self.board_id,
+                snapshot_v2,
+                self.highest_persisted_update_id,
+                object_count,
+                size_bytes,
+            )
+            .await
+        {
+            Ok(()) => {
+                self.pending_updates.clear();
+                self.pending_bytes = 0;
+                self.tail_rows = 0;
+                self.tail_bytes = 0;
+                metrics::record_snapshot_bytes(snapshot_len);
+                metrics::record_room_compaction();
+                return;
+            }
+            Err(PersistenceError::BoardNotFound) => return,
+            Err(PersistenceError::Backend(err)) => {
+                metrics::record_persist_error();
+                tracing::warn!(
+                    board_id = %self.board_id,
+                    error = %err,
+                    "shutdown snapshot failed; falling back to append_updates"
+                );
+            }
+        }
+
+        if !self.pending_updates.is_empty() {
+            let batch = std::mem::take(&mut self.pending_updates);
+            self.pending_bytes = 0;
+            let merged_res =
+                tokio::task::spawn_blocking(move || merge_v1_updates_to_v2(&batch)).await;
+            if let Ok(Ok(merged_v2)) = merged_res
+                && let Err(err) = persistence
+                    .append_updates(self.board_id, merged_v2, object_count)
+                    .await
+            {
+                metrics::record_persist_error();
+                tracing::error!(board_id = %self.board_id, error = %err, "shutdown fallback append failed");
+            }
+        }
+    }
+
+    /// Returns `true` if the actor should exit (e.g. board deleted or evicted after final flush).
     fn handle_persist_outcome(
         &mut self,
         join_res: Result<PersistJobOutcome, tokio::task::JoinError>,
@@ -1120,65 +1341,183 @@ impl RoomActor {
 
         match outcome {
             PersistJobOutcome::Flush {
-                mut batch,
+                batch,
                 batch_bytes,
                 elapsed,
                 result,
-            } => match result {
-                Ok((row_id, v2_len)) => {
-                    metrics::record_persist_flush(elapsed);
-                    self.persist_retry_attempts = 0;
-                    self.persist_retry_until = None;
-                    self.highest_persisted_update_id = self.highest_persisted_update_id.max(row_id);
-                    self.tail_rows = self.tail_rows.saturating_add(1);
-                    self.tail_bytes = self.tail_bytes.saturating_add(v2_len);
+            } => self.handle_flush_outcome(batch, batch_bytes, elapsed, result),
+            PersistJobOutcome::Compaction {
+                pending_included,
+                pending_included_bytes,
+                rows_compacted,
+                bytes_compacted,
+                snapshot_bytes,
+                result,
+            } => self.handle_compaction_outcome(
+                pending_included,
+                pending_included_bytes,
+                rows_compacted,
+                bytes_compacted,
+                snapshot_bytes,
+                result,
+            ),
+        }
+    }
 
-                    if self.pending_bytes >= self.config.flush_threshold_bytes {
-                        self.start_flush();
-                    } else if !self.pending_updates.is_empty() {
-                        self.flush_deadline =
-                            Some(tokio::time::Instant::now() + self.config.flush_interval);
-                    }
-                    false
-                }
-                Err(PersistenceError::BoardNotFound) => {
-                    tracing::info!(board_id = %self.board_id, "board deleted during flush; closing room");
-                    let all: Vec<u32> = self.connections.keys().copied().collect();
-                    for conn_id in all {
-                        self.remove_peer(conn_id, Some(CloseReason::BoardNotFoundOrDeleted));
-                    }
-                    true
-                }
-                Err(PersistenceError::Backend(err)) => {
-                    metrics::record_persist_error();
-                    self.persist_retry_attempts = self.persist_retry_attempts.saturating_add(1);
-                    let shift = self.persist_retry_attempts.saturating_sub(1).min(10);
-                    let multiplier = 1_u32 << shift;
-                    let backoff = self
-                        .config
-                        .persist_retry_base
-                        .saturating_mul(multiplier)
-                        .min(self.config.persist_retry_max);
-                    let retry_at = tokio::time::Instant::now() + backoff;
-                    self.persist_retry_until = Some(retry_at);
-                    self.flush_deadline = Some(retry_at);
+    fn handle_flush_outcome(
+        &mut self,
+        mut batch: Vec<Bytes>,
+        batch_bytes: usize,
+        elapsed: Duration,
+        result: Result<(i64, usize), PersistenceError>,
+    ) -> bool {
+        match result {
+            Ok((row_id, v2_len)) => {
+                metrics::record_persist_flush(elapsed);
+                self.persist_retry_attempts = 0;
+                self.persist_retry_until = None;
+                self.highest_persisted_update_id = self.highest_persisted_update_id.max(row_id);
+                self.tail_rows = self.tail_rows.saturating_add(1);
+                self.tail_bytes = self.tail_bytes.saturating_add(v2_len);
 
-                    tracing::warn!(
-                        board_id = %self.board_id,
-                        attempt = self.persist_retry_attempts,
-                        backoff_ms = backoff.as_millis(),
-                        error = %err,
-                        "write-behind flush failed; retrying with backoff"
+                if self.needs_compaction() && !self.compaction_backoff_active() {
+                    self.start_compaction();
+                } else if self.pending_bytes >= self.config.flush_threshold_bytes {
+                    self.start_flush();
+                } else if !self.pending_updates.is_empty() {
+                    self.flush_deadline =
+                        Some(tokio::time::Instant::now() + self.config.flush_interval);
+                } else if self.lifecycle == RoomLifecycle::EvictingWhenClean
+                    && self.connections.is_empty()
+                {
+                    return self.registry.try_evict(
+                        self.board_id,
+                        self.instance_id,
+                        &mut self.cmd_rx,
                     );
-
-                    // Prepend failed batch back so no updates are dropped and cap calculation stays exact.
-                    let newer = std::mem::take(&mut self.pending_updates);
-                    batch.extend(newer);
-                    self.pending_updates = batch;
-                    self.pending_bytes = self.pending_bytes.saturating_add(batch_bytes);
-                    false
                 }
-            },
+                false
+            }
+            Err(PersistenceError::BoardNotFound) => {
+                tracing::info!(board_id = %self.board_id, "board deleted during flush; closing room");
+                self.close_all_peers(CloseReason::BoardNotFoundOrDeleted);
+                true
+            }
+            Err(PersistenceError::Backend(err)) => {
+                metrics::record_persist_error();
+                self.persist_retry_attempts = self.persist_retry_attempts.saturating_add(1);
+                let backoff = compute_backoff(
+                    self.config.persist_retry_base,
+                    self.config.persist_retry_max,
+                    self.persist_retry_attempts,
+                );
+                let retry_at = tokio::time::Instant::now() + backoff;
+                self.persist_retry_until = Some(retry_at);
+                self.flush_deadline = Some(retry_at);
+
+                tracing::warn!(
+                    board_id = %self.board_id,
+                    attempt = self.persist_retry_attempts,
+                    backoff_ms = backoff.as_millis(),
+                    error = %err,
+                    "write-behind flush failed; retrying with backoff"
+                );
+
+                // Prepend failed batch back so no updates are dropped and cap calculation stays exact.
+                let newer = std::mem::take(&mut self.pending_updates);
+                batch.extend(newer);
+                self.pending_updates = batch;
+                self.pending_bytes = self.pending_bytes.saturating_add(batch_bytes);
+                false
+            }
+        }
+    }
+
+    fn handle_compaction_outcome(
+        &mut self,
+        mut pending_included: Vec<Bytes>,
+        pending_included_bytes: usize,
+        rows_compacted: usize,
+        bytes_compacted: usize,
+        snapshot_bytes: usize,
+        result: Result<(), PersistenceError>,
+    ) -> bool {
+        match result {
+            Ok(()) => {
+                self.compaction_retry_attempts = 0;
+                self.compaction_retry_until = None;
+                self.tail_rows = self.tail_rows.saturating_sub(rows_compacted);
+                self.tail_bytes = self.tail_bytes.saturating_sub(bytes_compacted);
+                metrics::record_snapshot_bytes(snapshot_bytes);
+                metrics::record_room_compaction();
+
+                if self.pending_bytes >= self.config.flush_threshold_bytes {
+                    self.start_flush();
+                } else if !self.pending_updates.is_empty() {
+                    self.flush_deadline =
+                        Some(tokio::time::Instant::now() + self.config.flush_interval);
+                } else if self.lifecycle == RoomLifecycle::EvictingWhenClean
+                    && self.connections.is_empty()
+                    && !self.needs_final_persist()
+                {
+                    return self.registry.try_evict(
+                        self.board_id,
+                        self.instance_id,
+                        &mut self.cmd_rx,
+                    );
+                }
+                false
+            }
+            Err(PersistenceError::BoardNotFound) => {
+                tracing::info!(board_id = %self.board_id, "board deleted during compaction; closing room");
+                self.close_all_peers(CloseReason::BoardNotFoundOrDeleted);
+                true
+            }
+            Err(PersistenceError::Backend(err)) => {
+                metrics::record_persist_error();
+                self.compaction_retry_attempts = self.compaction_retry_attempts.saturating_add(1);
+                let backoff = compute_backoff(
+                    self.config.persist_retry_base,
+                    self.config.persist_retry_max,
+                    self.compaction_retry_attempts,
+                );
+                self.compaction_retry_until = Some(tokio::time::Instant::now() + backoff);
+
+                tracing::warn!(
+                    board_id = %self.board_id,
+                    attempt = self.compaction_retry_attempts,
+                    backoff_ms = backoff.as_millis(),
+                    error = %err,
+                    "snapshot compaction failed; retaining update log and retrying"
+                );
+
+                if !pending_included.is_empty() {
+                    let newer = std::mem::take(&mut self.pending_updates);
+                    pending_included.extend(newer);
+                    self.pending_updates = pending_included;
+                    self.pending_bytes = self.pending_bytes.saturating_add(pending_included_bytes);
+                    if !self.persist_backoff_active() {
+                        self.start_flush();
+                    }
+                } else if self.lifecycle == RoomLifecycle::EvictingWhenClean
+                    && self.connections.is_empty()
+                    && self.pending_updates.is_empty()
+                {
+                    return self.registry.try_evict(
+                        self.board_id,
+                        self.instance_id,
+                        &mut self.cmd_rx,
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    fn close_all_peers(&mut self, reason: CloseReason) {
+        let all: Vec<u32> = self.connections.keys().copied().collect();
+        for conn_id in all {
+            self.remove_peer(conn_id, Some(reason));
         }
     }
 
@@ -1316,6 +1655,16 @@ impl RoomActor {
             self.remove_peer(conn_id, Some(reason));
         }
     }
+}
+
+fn default_snapshot_concurrency() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 16))
+}
+
+fn compute_backoff(base: Duration, max: Duration, attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(10);
+    let multiplier = 1_u32 << shift;
+    base.saturating_mul(multiplier).min(max)
 }
 
 async fn join_handle_opt<T>(

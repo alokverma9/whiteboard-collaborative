@@ -104,6 +104,13 @@ async fn run_writer<Si, E>(
             biased;
 
             reason = disconnect.wait() => {
+                if reason != CloseReason::Backpressure {
+                    while let Ok(frame) = reliable_rx.try_recv() {
+                        if sink.send(WsMessage::Binary(frame)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
                 send_close_frame(&mut sink, reason).await;
                 close_sent = true;
                 break;

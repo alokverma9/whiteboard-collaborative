@@ -64,14 +64,14 @@ pub async fn serve_with_pool_and_listeners(
     let state = AppState::with_pool_and_config(db_pool, config);
     let rooms = Arc::clone(state.rooms());
     let ws_shutdown_token = shutdown_token.clone();
-    tokio::spawn(async move {
+    let ws_shutdown_task = tokio::spawn(async move {
         ws_shutdown_token.cancelled().await;
         rooms.shutdown_all().await;
     });
 
     let app = build_router_with_state(config, state);
     let metrics_app = metrics_router(metrics_handle);
-    serve_routers_with_listeners(
+    let result = serve_routers_with_listeners(
         config,
         http_listener,
         app,
@@ -80,7 +80,10 @@ pub async fn serve_with_pool_and_listeners(
         shutdown_token,
         on_shutdown,
     )
-    .await
+    .await;
+
+    let _ = tokio::time::timeout(config.shutdown_timeout, ws_shutdown_task).await;
+    result
 }
 
 /// Serve caller-provided HTTP and metrics routers until `shutdown_token` is cancelled,

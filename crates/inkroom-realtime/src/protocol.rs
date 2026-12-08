@@ -222,6 +222,8 @@ pub struct PresenceCursor {
     pub y: f32,
     /// Active tool identifier (`u8`).
     pub tool: u8,
+    /// 32-bit FNV-1a hash of the primary selected object ID (`0` = empty selection).
+    pub selection_hash: u32,
 }
 
 /// Participant join announcement inside a [`PresenceBatch`].
@@ -670,7 +672,7 @@ fn encode_presence_local(msg: &PresenceLocal, out: &mut BytesMut) -> Result<(), 
 }
 
 fn decode_presence_batch(r: &mut SliceReader<'_>) -> Result<PresenceBatch, CodecError> {
-    const CURSOR_WIRE_BYTES: usize = 4 + 4 + 4 + 1;
+    const CURSOR_WIRE_BYTES: usize = 4 + 4 + 4 + 1 + 4;
     const JOIN_MIN_WIRE_BYTES: usize = 4 + 16 + 1 + 1;
     const LEAVE_WIRE_BYTES: usize = 4;
 
@@ -684,11 +686,13 @@ fn decode_presence_batch(r: &mut SliceReader<'_>) -> Result<PresenceBatch, Codec
         let x = r.read_f32_finite()?;
         let y = r.read_f32_finite()?;
         let tool = r.read_u8()?;
+        let selection_hash = r.read_u32()?;
         cursors.push(PresenceCursor {
             conn_id,
             x,
             y,
             tool,
+            selection_hash,
         });
     }
 
@@ -762,6 +766,7 @@ fn encode_presence_batch(msg: &PresenceBatch, out: &mut BytesMut) -> Result<(), 
         out.put_f32(c.x);
         out.put_f32(c.y);
         out.put_u8(c.tool);
+        out.put_u32(c.selection_hash);
     }
 
     write_varuint(msg.joins.len() as u64, out);
@@ -1027,14 +1032,20 @@ mod tests {
     }
 
     fn arb_presence_batch() -> impl Strategy<Value = Frame> {
-        let cursor = (any::<u32>(), finite_f32(), finite_f32(), any::<u8>()).prop_map(
-            |(conn_id, x, y, tool)| PresenceCursor {
+        let cursor = (
+            any::<u32>(),
+            finite_f32(),
+            finite_f32(),
+            any::<u8>(),
+            any::<u32>(),
+        )
+            .prop_map(|(conn_id, x, y, tool, selection_hash)| PresenceCursor {
                 conn_id,
                 x,
                 y,
                 tool,
-            },
-        );
+                selection_hash,
+            });
         let join = (
             any::<u32>(),
             any::<[u8; 16]>(),

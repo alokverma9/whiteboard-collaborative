@@ -7,6 +7,7 @@
 pub mod connection;
 pub mod metrics;
 pub mod persistence;
+pub mod presence;
 pub mod protocol;
 pub mod queues;
 pub mod room;

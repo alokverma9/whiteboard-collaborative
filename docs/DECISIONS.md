@@ -72,3 +72,7 @@ numbers shift by one from the initial `0004..0008` draft (`0007+` in P14/P17).
 **D-023 — Use `@clerk/react` (Core 3) instead of deprecated `@clerk/clerk-react`** · Accepted · 2026-12-08 ·
 `web/package.json` uses `@clerk/react` (`6.x`) rather than `@clerk/clerk-react` (`5.x`), while pinning `react-router` to `7.x` per `TECH_STACK.md`.
 Why: `@clerk/clerk-react` is officially deprecated in favor of `@clerk/react` and pulls `@clerk/shared@3.x` with a `postinstall` script blocked by `pnpm@12` build-script policies; `@clerk/react` supports React 19 natively with no install scripts. Trade-off: uses Core 3 components (`<Show when="signed-in">`) instead of Core 2 `<SignedIn>`.
+
+**D-024 — Carry `u32 selectionHash` in `0x11 PRESENCE_BATCH` cursors** · Accepted · 2026-12-08 ·
+Extend `0x11 PRESENCE_BATCH` cursor tuples with `u32 selectionHash` (`cursors × (u32 connId, f32 x, f32 y, u8 tool, u32 selectionHash)`), matching `0x10 PRESENCE_LOCAL`, using 32-bit FNV-1a of the primary selected object ID (`0` = empty selection).
+Why: `API_SPEC.md` already carried `selectionHash` on `0x10 PRESENCE_LOCAL`, and `P10-02` / `UI_UX_GUIDELINES.md` §6 require rendering remote selection outlines without inflating hot presence packets with variable-length ID lists. Trade-off: multi-object selections highlight the primary selected object.

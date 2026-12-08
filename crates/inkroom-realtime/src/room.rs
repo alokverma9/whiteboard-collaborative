@@ -26,18 +26,13 @@ use crate::{
         LoadedRoomState, PersistenceError, RoomPersistence, build_doc_from_loaded,
         count_doc_objects, encode_doc_v2, merge_v1_updates_to_v2,
     },
+    presence::RoomPresence,
     protocol::{
-        ControlCode, ControlMessage, DEFAULT_MAX_FRAME_BYTES, Frame, FrameType,
-        MAX_PRESENCE_CURSORS, MAX_PRESENCE_JOINS, MAX_PRESENCE_LEAVES, PresenceBatch,
-        PresenceCursor, PresenceJoin, PresenceLocal, decode_yjs_state_vector, decode_yjs_update,
-        encode_raw_yjs_frame,
+        ControlCode, ControlMessage, DEFAULT_MAX_FRAME_BYTES, Frame, FrameType, PresenceLocal,
+        decode_yjs_state_vector, decode_yjs_update, encode_raw_yjs_frame,
     },
     queues::{CloseReason, DisconnectSignal, LossyQueue},
 };
-
-const CURSOR_COLORS: [&str; 8] = [
-    "#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899", "#06B6D4", "#84CC16",
-];
 
 /// Configuration bounds and intervals for [`RoomRegistry`] and [`RoomActor`].
 #[derive(Debug, Clone)]
@@ -509,14 +504,11 @@ impl RoomRegistry {
 
 struct PeerEntry {
     user_id: UserId,
-    display_name: String,
-    color: String,
     role: Role,
     reliable_tx: mpsc::Sender<Bytes>,
     lossy: Arc<LossyQueue>,
     disconnect: Arc<DisconnectSignal>,
     strikes: Arc<StrikeCounter>,
-    cursor: Option<(f32, f32, u8)>,
 }
 
 enum PersistJobOutcome {
@@ -573,9 +565,7 @@ struct RoomActor {
     first_join_recorded: bool,
     connections: HashMap<u32, PeerEntry>,
     next_conn_id: u32,
-    presence_dirty: bool,
-    pending_joins: Vec<PresenceJoin>,
-    pending_leaves: Vec<u32>,
+    presence: RoomPresence,
     idle_since: Option<tokio::time::Instant>,
 }
 
@@ -627,9 +617,7 @@ impl RoomActor {
             first_join_recorded: false,
             connections: HashMap::new(),
             next_conn_id: 1,
-            presence_dirty: false,
-            pending_joins: Vec::new(),
-            pending_leaves: Vec::new(),
+            presence: RoomPresence::new(),
             idle_since: Some(tokio::time::Instant::now()),
         }
     }
@@ -705,10 +693,8 @@ impl RoomActor {
                 } else {
                     None
                 };
-            let has_presence_work = !self.connections.is_empty()
-                && (self.presence_dirty
-                    || !self.pending_joins.is_empty()
-                    || !self.pending_leaves.is_empty());
+            let has_presence_work =
+                !self.connections.is_empty() && self.presence.has_pending_work();
 
             tokio::select! {
                 biased;
@@ -758,7 +744,7 @@ impl RoomActor {
     fn handle_command(&mut self, cmd: RoomCommand) -> bool {
         match cmd {
             RoomCommand::Join { identity, reply } => {
-                let res = self.handle_join(identity);
+                let res = self.handle_join(&identity);
                 let _ = reply.send(res);
                 false
             }
@@ -815,55 +801,39 @@ impl RoomActor {
         }
     }
 
-    fn handle_join(&mut self, identity: PeerIdentity) -> Result<PeerSubscription, JoinError> {
+    fn handle_join(&mut self, identity: &PeerIdentity) -> Result<PeerSubscription, JoinError> {
         if self.connections.len() >= self.config.max_connections_per_room {
             return Err(JoinError::RoomFull);
         }
 
         let conn_id = self.allocate_conn_id();
-        let color = CURSOR_COLORS[(conn_id as usize) % CURSOR_COLORS.len()].to_owned();
         let (reliable_tx, reliable_rx) = mpsc::channel(self.config.reliable_queue_cap);
         let lossy = LossyQueue::new(self.config.lossy_queue_cap);
         let disconnect = DisconnectSignal::new();
         let strikes = StrikeCounter::new(self.config.max_strikes);
 
-        // Snapshot existing peer joins & server state vector BEFORE mutating connections.
-        self.send_initial_join_frames(&reliable_tx, identity.role);
-
-        let join_notice = PresenceJoin {
-            conn_id,
-            user_id: identity.user_id,
-            name: truncate_utf8(
-                &identity.display_name,
-                crate::protocol::MAX_PRESENCE_NAME_BYTES,
-            ),
-            color: color.clone(),
-        };
+        // Snapshot existing peers & server state vector BEFORE mutating connections/presence.
+        self.send_initial_join_frames(&reliable_tx, &lossy, identity.role);
 
         self.connections.insert(
             conn_id,
             PeerEntry {
                 user_id: identity.user_id,
-                display_name: identity.display_name,
-                color,
                 role: identity.role,
                 reliable_tx,
                 lossy: Arc::clone(&lossy),
                 disconnect: Arc::clone(&disconnect),
                 strikes: Arc::clone(&strikes),
-                cursor: None,
             },
         );
+        self.presence
+            .on_join(conn_id, identity.user_id, &identity.display_name);
         self.idle_since = None;
         self.lifecycle = RoomLifecycle::Active;
         metrics::inc_connections_active();
         if !self.first_join_recorded {
             self.first_join_recorded = true;
             metrics::record_first_join(self.created_at.elapsed());
-        }
-
-        if self.pending_joins.len() < MAX_PRESENCE_JOINS {
-            self.pending_joins.push(join_notice);
         }
 
         Ok(PeerSubscription {
@@ -878,32 +848,12 @@ impl RoomActor {
         })
     }
 
-    fn send_initial_join_frames(&self, reliable_tx: &mpsc::Sender<Bytes>, role: Role) {
-        let initial_joins: Vec<PresenceJoin> = self
-            .connections
-            .iter()
-            .take(MAX_PRESENCE_JOINS)
-            .map(|(&id, peer)| PresenceJoin {
-                conn_id: id,
-                user_id: peer.user_id,
-                name: truncate_utf8(&peer.display_name, crate::protocol::MAX_PRESENCE_NAME_BYTES),
-                color: peer.color.clone(),
-            })
-            .collect();
-        let initial_cursors: Vec<PresenceCursor> = self
-            .connections
-            .iter()
-            .filter_map(|(&id, peer)| {
-                peer.cursor.map(|(x, y, tool)| PresenceCursor {
-                    conn_id: id,
-                    x,
-                    y,
-                    tool,
-                })
-            })
-            .take(MAX_PRESENCE_CURSORS)
-            .collect();
-
+    fn send_initial_join_frames(
+        &self,
+        reliable_tx: &mpsc::Sender<Bytes>,
+        lossy: &LossyQueue,
+        role: Role,
+    ) {
         let sv_bytes = {
             let txn = self.doc.transact();
             txn.state_vector().encode_v1()
@@ -923,16 +873,13 @@ impl RoomActor {
             }
         }
 
-        if !initial_joins.is_empty() || !initial_cursors.is_empty() {
-            let batch = Frame::PresenceBatch(PresenceBatch {
-                cursors: initial_cursors,
-                joins: initial_joins,
-                leaves: Vec::new(),
-            });
-            if let Ok(encoded) = batch.encode(self.config.max_frame_bytes) {
-                let _ = reliable_tx.try_send(encoded);
-                metrics::record_frame_out(FrameType::PresenceBatch);
+        if let Some(batch) = self.presence.snapshot_for_new_peer()
+            && let Ok(encoded) = Frame::PresenceBatch(batch).encode(self.config.max_frame_bytes)
+        {
+            if lossy.push_drop_oldest(encoded) {
+                metrics::record_lossy_drop();
             }
+            metrics::record_frame_out(FrameType::PresenceBatch);
         }
     }
 
@@ -943,9 +890,7 @@ impl RoomActor {
             }
             peer.lossy.close();
             metrics::dec_connections_active();
-            if self.pending_leaves.len() < MAX_PRESENCE_LEAVES {
-                self.pending_leaves.push(conn_id);
-            }
+            self.presence.on_leave(conn_id);
             if self.connections.is_empty() {
                 self.idle_since = Some(tokio::time::Instant::now());
             }
@@ -1118,10 +1063,7 @@ impl RoomActor {
         if !can(sender_role, Action::SendPresence) {
             return;
         }
-        if let Some(peer) = self.connections.get_mut(&conn_id) {
-            peer.cursor = Some((presence.x, presence.y, presence.tool));
-            self.presence_dirty = true;
-        }
+        self.presence.on_local_update(conn_id, presence);
     }
 
     fn handle_live_stroke(&mut self, conn_id: u32, sender_role: Role, raw: &Bytes) {
@@ -1659,42 +1601,44 @@ impl RoomActor {
     }
 
     fn flush_presence_batch(&mut self) {
-        let cursors: Vec<PresenceCursor> = if self.presence_dirty {
-            self.connections
-                .iter()
-                .filter_map(|(&id, peer)| {
-                    peer.cursor.map(|(x, y, tool)| PresenceCursor {
-                        conn_id: id,
-                        x,
-                        y,
-                        tool,
-                    })
-                })
-                .take(MAX_PRESENCE_CURSORS)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.presence_dirty = false;
-
-        let joins = std::mem::take(&mut self.pending_joins);
-        let leaves = std::mem::take(&mut self.pending_leaves);
-
-        if cursors.is_empty() && joins.is_empty() && leaves.is_empty() {
-            return;
-        }
-
-        let batch = Frame::PresenceBatch(PresenceBatch {
-            cursors,
-            joins,
-            leaves,
-        });
-        let Ok(encoded) = batch.encode(self.config.max_frame_bytes) else {
+        let Some(full_batch) = self.presence.drain_batch() else {
             return;
         };
 
-        for peer in self.connections.values() {
-            if peer.lossy.push_drop_oldest(encoded.clone()) {
+        let mut shared_encoded: Option<Bytes> = None;
+
+        for (&recipient_id, peer) in &self.connections {
+            let mentions_self = full_batch.cursors.iter().any(|c| c.conn_id == recipient_id)
+                || full_batch.joins.iter().any(|j| j.conn_id == recipient_id)
+                || full_batch.leaves.contains(&recipient_id);
+
+            let frame_bytes = if mentions_self {
+                let Some(filtered) = RoomPresence::filter_for_recipient(&full_batch, recipient_id)
+                else {
+                    continue;
+                };
+                let Ok(encoded) =
+                    Frame::PresenceBatch(filtered).encode(self.config.max_frame_bytes)
+                else {
+                    continue;
+                };
+                encoded
+            } else {
+                if shared_encoded.is_none() {
+                    let Ok(encoded) = Frame::PresenceBatch(full_batch.clone())
+                        .encode(self.config.max_frame_bytes)
+                    else {
+                        return;
+                    };
+                    shared_encoded = Some(encoded);
+                }
+                let Some(cached) = shared_encoded.as_ref() else {
+                    continue;
+                };
+                cached.clone()
+            };
+
+            if peer.lossy.push_drop_oldest(frame_bytes) {
                 metrics::record_lossy_drop();
             }
             metrics::record_frame_out(FrameType::PresenceBatch);
@@ -1751,15 +1695,4 @@ async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
         Some(at) => tokio::time::sleep_until(at).await,
         None => std::future::pending().await,
     }
-}
-
-fn truncate_utf8(input: &str, max_bytes: usize) -> String {
-    if input.len() <= max_bytes {
-        return input.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    input[..end].to_owned()
 }

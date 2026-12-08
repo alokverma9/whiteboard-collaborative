@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Custom WebSocket sync provider (`lib/ws`) with binary protocol frame codec (`0x00..0x21`), single-use WS ticket fetching, Yjs `SYNC_STEP1`/`SYNC_STEP2`/`UPDATE` handshake, exponential backoff + jitter reconnects (fresh ticket per attempt), `online`/`offline` handling, and `CONTROL` / close-code handling.
+- Batched local Yjs update transmission (25 ms via `Y.mergeUpdates`), `REMOTE_ORIGIN` transaction tagging preserving local `Y.UndoManager` isolation, `ConnectionStatusChip` (`Connected`, `Syncing`, `Reconnecting…`, `Offline`), and server role / view-only enforcement in `BoardEditorPage`.
+- Ephemeral `LIVE_STROKE` streaming while drawing with the pen tool, remote live-stroke rendering, automatic replacement on commit, and per-frame object/stroke/time-budget caps in `BoardRenderer`.
+- Two-browser Playwright E2E collaboration tests against live `inkroom-server` and PostgreSQL covering draw/move/delete convergence, concurrent shape edits, and mid-session server kill/reconnect resync.
 - Local-only Yjs board document schema (`lib/crdt`) with fractional z-indexing, strict Zod hostile-object validation, `int16` delta-quantized stroke packing, quadratic mid-point smoothing, and shared conformance fixtures in `fixtures/`.
 - DPR-aware Canvas2D renderer (`lib/render`) with `requestAnimationFrame` dirty-flag scheduling, `rbush` viewport culling, pan/zoom/pinch/Space-drag camera, dot grid, and theme-adaptive palette.
 - Drawing and selection tools (`features/editor`): select, pen (`getCoalescedEvents()`), rectangle, ellipse, line, arrow, inline text, sticky note, hand pan, marquee/shift multi-select, move/resize handles, duplicate, z-order, style inspector, local `Y.UndoManager`, `?` shortcuts dialog, `aria-live` announcements, and prop-driven view-only mode.

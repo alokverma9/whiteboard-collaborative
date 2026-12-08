@@ -1,6 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type Route } from "@playwright/test";
 
+declare const Buffer: { from(data: readonly number[]): Uint8Array };
+
 const SAMPLE_USER_ID = "01930000-0000-7000-8000-000000000001";
 const SAMPLE_BOARD_ID = "01930000-0000-7000-8000-000000000010";
 
@@ -104,8 +106,58 @@ async function setupEditorSession(page: Page): Promise<string[]> {
   });
 
   await page.route("**/api/**", async (route: Route) => {
-    apiRequests.push(route.request().url());
-    await route.abort();
+    const request = route.request();
+    const url = new URL(request.url());
+    apiRequests.push(request.url());
+
+    if (request.method() === "GET" && url.pathname === `/api/v1/boards/${SAMPLE_BOARD_ID}`) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          id: SAMPLE_BOARD_ID,
+          title: "Local test board",
+          visibility: "private",
+          ownerId: SAMPLE_USER_ID,
+          workspaceId: null,
+          myRole: "owner",
+          objectCount: 0,
+          updatedAt: new Date().toISOString(),
+          createdAt: new Date().toISOString(),
+        }),
+      });
+      return;
+    }
+
+    if (
+      request.method() === "POST" &&
+      url.pathname === `/api/v1/boards/${SAMPLE_BOARD_ID}/ws-ticket`
+    ) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ticket: "e2e-ticket",
+          expiresAt: new Date(Date.now() + 30_000).toISOString(),
+          wsUrl: `ws://127.0.0.1:4173/ws/boards/${SAMPLE_BOARD_ID}?ticket=e2e-ticket`,
+        }),
+      });
+      return;
+    }
+
+    await route.fulfill({ status: 404, body: "{}" });
+  });
+
+  await page.routeWebSocket(/\/ws\/boards\//, (ws) => {
+    let handshaked = false;
+    ws.onMessage(() => {
+      if (!handshaked) {
+        handshaked = true;
+        // Send empty SYNC_STEP1 ([0x00, 0x00]) and empty SYNC_STEP2 ([0x01, 0x00, 0x00]).
+        ws.send(Buffer.from([0x00, 0x00]));
+        ws.send(Buffer.from([0x01, 0x00, 0x00]));
+      }
+    });
   });
 
   return apiRequests;
@@ -217,8 +269,9 @@ test.describe("Board canvas editor (Phase 07)", () => {
     const toggledAxe = await new AxeBuilder({ page }).analyze();
     expect(toggledAxe.violations).toEqual([]);
 
-    // Local-only phase: zero network calls made by editor
-    expect(apiRequests).toEqual([]);
+    // Connected status chip renders cleanly with zero runtime errors
+    await expect(page.getByTestId("connection-status-chip")).toHaveText("Connected");
+    expect(apiRequests.length).toBeGreaterThan(0);
     expect(errors).toEqual([]);
   });
 });

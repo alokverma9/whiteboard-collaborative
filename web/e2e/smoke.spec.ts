@@ -1,6 +1,8 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Page, type Route } from "@playwright/test";
 
+declare const Buffer: { from(data: readonly number[]): Uint8Array };
+
 interface MockSessionOptions {
   signedIn: boolean;
 }
@@ -251,7 +253,7 @@ async function setupRoutes(page: Page, options: MockSessionOptions) {
     });
   });
 
-  await page.route("**/api/v1/boards*", async (route: Route) => {
+  await page.route("**/api/v1/boards**", async (route: Route) => {
     const request = route.request();
     const url = new URL(request.url());
     const pathname = url.pathname;
@@ -296,6 +298,20 @@ async function setupRoutes(page: Page, options: MockSessionOptions) {
     const match = /^\/api\/v1\/boards\/([^/]+)$/.exec(pathname);
     if (match !== null) {
       const id = match[1];
+      if (request.method() === "GET") {
+        const existing = boards.find((b) => b.id === id);
+        if (existing === undefined) {
+          await route.fulfill({ status: 404, body: "{}" });
+          return;
+        }
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(existing),
+        });
+        return;
+      }
+
       if (request.method() === "PATCH") {
         const payload = request.postDataJSON() as { title: string };
         const existing = boards.find((b) => b.id === id);
@@ -320,7 +336,31 @@ async function setupRoutes(page: Page, options: MockSessionOptions) {
       }
     }
 
+    if (request.method() === "POST" && /^\/api\/v1\/boards\/[^/]+\/ws-ticket$/.test(pathname)) {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ticket: "smoke-ticket",
+          expiresAt: new Date(Date.now() + 30_000).toISOString(),
+          wsUrl: `ws://127.0.0.1:4173/ws/boards/${SAMPLE_BOARD_ID}?ticket=smoke-ticket`,
+        }),
+      });
+      return;
+    }
+
     await route.fallback();
+  });
+
+  await page.routeWebSocket(/\/ws\/boards\//, (ws) => {
+    let handshaked = false;
+    ws.onMessage(() => {
+      if (!handshaked) {
+        handshaked = true;
+        ws.send(Buffer.from([0x00, 0x00]));
+        ws.send(Buffer.from([0x01, 0x00, 0x00]));
+      }
+    });
   });
 }
 

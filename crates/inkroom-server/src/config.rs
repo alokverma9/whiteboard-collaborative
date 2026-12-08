@@ -24,6 +24,7 @@ const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024;
 const DEFAULT_ROOM_IDLE_SECS: u64 = 300;
 const DEFAULT_WS_MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 const DEFAULT_MAX_CONNECTIONS_PER_ROOM: usize = 50;
+const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 20;
 
 /// Log output format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -103,6 +104,8 @@ pub struct Config {
     pub ws_max_message_bytes: usize,
     /// Maximum concurrent WebSocket connections per room.
     pub max_connections_per_room: usize,
+    /// Maximum concurrent WebSocket connections per client IP.
+    pub max_connections_per_ip: usize,
     /// `PostgreSQL` connection pool configuration.
     pub db_pool: PoolConfig,
 }
@@ -175,6 +178,7 @@ impl Config {
             room_idle_secs: realtime.room_idle_secs,
             ws_max_message_bytes: realtime.ws_max_message_bytes,
             max_connections_per_room: realtime.max_connections_per_room,
+            max_connections_per_ip: realtime.max_connections_per_ip,
             db_pool,
         })
     }
@@ -205,6 +209,7 @@ struct RealtimeConfig {
     room_idle_secs: u64,
     ws_max_message_bytes: usize,
     max_connections_per_room: usize,
+    max_connections_per_ip: usize,
 }
 
 fn parse_binds<F>(get_env: &mut F) -> Result<(SocketAddr, SocketAddr), ConfigError>
@@ -309,6 +314,13 @@ where
         max_connections_per_room: parse_usize_range(
             "MAX_CONNECTIONS_PER_ROOM",
             DEFAULT_MAX_CONNECTIONS_PER_ROOM,
+            1,
+            10_000,
+            get_env,
+        )?,
+        max_connections_per_ip: parse_usize_range(
+            "MAX_CONNECTIONS_PER_IP",
+            DEFAULT_MAX_CONNECTIONS_PER_IP,
             1,
             10_000,
             get_env,

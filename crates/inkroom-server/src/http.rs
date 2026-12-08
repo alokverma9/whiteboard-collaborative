@@ -45,6 +45,7 @@ use crate::{
         redeem_share_link, revoke_share_link,
     },
     telemetry::{SafeMakeRequestId, X_REQUEST_ID, redact_uri, sensitive_header_list},
+    ws_tickets::{WsTicketService, issue_ws_ticket},
 };
 
 const DEFAULT_PUBLIC_APP_ORIGIN: &str = "http://localhost:5173";
@@ -56,7 +57,9 @@ pub struct AppState {
     health_check_timeout: Duration,
     auth: Option<JwtValidator>,
     public_app_origin: String,
+    allowed_origins: Arc<Vec<String>>,
     redeem_limiter: Arc<RedeemRateLimiter>,
+    ws_tickets: Arc<WsTicketService>,
 }
 
 impl AppState {
@@ -67,7 +70,9 @@ impl AppState {
             health_check_timeout,
             auth: None,
             public_app_origin: DEFAULT_PUBLIC_APP_ORIGIN.to_owned(),
+            allowed_origins: Arc::new(vec![DEFAULT_PUBLIC_APP_ORIGIN.to_owned()]),
             redeem_limiter: default_redeem_limiter(),
+            ws_tickets: Arc::new(WsTicketService::with_defaults()),
         }
     }
 
@@ -78,7 +83,9 @@ impl AppState {
             health_check_timeout: config.db_pool.health_check_timeout,
             auth: build_validator_from_config(config),
             public_app_origin: resolve_public_app_origin(config),
+            allowed_origins: Arc::new(extract_allowed_origins(config)),
             redeem_limiter: default_redeem_limiter(),
+            ws_tickets: Arc::new(WsTicketService::with_defaults()),
         }
     }
 
@@ -93,6 +100,23 @@ impl AppState {
     #[must_use]
     pub fn with_redeem_quota(mut self, quota: Quota) -> Self {
         self.redeem_limiter = Arc::new(RateLimiter::keyed(quota));
+        self
+    }
+
+    /// Override the WebSocket ticket TTL (used in integration tests).
+    #[must_use]
+    pub fn with_ws_ticket_ttl(mut self, ttl: Duration) -> Self {
+        self.ws_tickets = Arc::new(WsTicketService::new(
+            ttl,
+            crate::ws_tickets::DEFAULT_MAX_WS_TICKETS,
+        ));
+        self
+    }
+
+    /// Override the allowed Origin list (used in integration tests).
+    #[must_use]
+    pub fn with_allowed_origins(mut self, origins: Vec<String>) -> Self {
+        self.allowed_origins = Arc::new(origins);
         self
     }
 
@@ -117,9 +141,19 @@ impl AppState {
         &self.public_app_origin
     }
 
+    /// Return the allowed CORS/WebSocket origins.
+    pub fn allowed_origins(&self) -> &[String] {
+        &self.allowed_origins
+    }
+
     /// Return the per-user rate limiter for share-link redemptions.
     pub fn redeem_limiter(&self) -> &RedeemRateLimiter {
         &self.redeem_limiter
+    }
+
+    /// Return the single-use WebSocket ticket service.
+    pub fn ws_tickets(&self) -> &WsTicketService {
+        &self.ws_tickets
     }
 
     fn from_config_lazy(config: &Config) -> Self {
@@ -136,9 +170,20 @@ impl AppState {
             health_check_timeout: config.db_pool.health_check_timeout,
             auth: build_validator_from_config(config),
             public_app_origin: resolve_public_app_origin(config),
+            allowed_origins: Arc::new(extract_allowed_origins(config)),
             redeem_limiter: default_redeem_limiter(),
+            ws_tickets: Arc::new(WsTicketService::with_defaults()),
         }
     }
+}
+
+fn extract_allowed_origins(config: &Config) -> Vec<String> {
+    config
+        .allowed_origins
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 fn resolve_public_app_origin(config: &Config) -> String {
@@ -259,6 +304,7 @@ fn build_api_router(state: AppState) -> Router {
             delete(revoke_share_link),
         )
         .route("/api/v1/share-links/redeem", post(redeem_share_link))
+        .route("/api/v1/boards/{id}/ws-ticket", post(issue_ws_ticket))
         .with_state(state)
 }
 

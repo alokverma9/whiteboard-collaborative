@@ -1,0 +1,1000 @@
+//! Room registry and room-per-actor CRDT/presence coordinator (`D-003`, `P06-05`, `P06-06`).
+//!
+//! Each active board is owned by a single Tokio task (`RoomActor`) that owns the
+//! `yrs::Doc` (with GC enabled), active peer table, and coalesced presence state.
+//! No locks are held on the hot path and no `yrs` transaction is ever held across `.await`.
+
+use std::collections::HashMap;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU32, AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use inkroom_core::{
+    board::{Action, Role, can},
+    ids::{BoardId, UserId},
+};
+use thiserror::Error;
+use tokio::sync::{mpsc, oneshot};
+use yrs::{Doc, Options, ReadTxn, Transact, updates::encoder::Encode};
+
+use crate::{
+    metrics,
+    protocol::{
+        ControlCode, ControlMessage, DEFAULT_MAX_FRAME_BYTES, Frame, FrameType,
+        MAX_PRESENCE_CURSORS, MAX_PRESENCE_JOINS, MAX_PRESENCE_LEAVES, PresenceBatch,
+        PresenceCursor, PresenceJoin, PresenceLocal, decode_yjs_state_vector, decode_yjs_update,
+        encode_raw_yjs_frame,
+    },
+    queues::{CloseReason, DisconnectSignal, LossyQueue},
+};
+
+const CURSOR_COLORS: [&str; 8] = [
+    "#3B82F6", "#10B981", "#F59E0B", "#EF4444", "#8B5CF6", "#EC4899", "#06B6D4", "#84CC16",
+];
+
+/// Configuration bounds and intervals for [`RoomRegistry`] and [`RoomActor`].
+#[derive(Debug, Clone)]
+pub struct RoomConfig {
+    /// Idle timeout before an empty room actor evicts itself (default 300 s).
+    pub idle_timeout: Duration,
+    /// Maximum concurrent connections per board room (default 50).
+    pub max_connections_per_room: usize,
+    /// Maximum concurrent active rooms on this node (default 10,000, `S-16`).
+    pub max_active_rooms: usize,
+    /// Maximum incoming/outgoing binary WebSocket frame bytes (default 1 MiB).
+    pub max_frame_bytes: usize,
+    /// Bounded reliable outbound queue capacity per connection (default 256).
+    pub reliable_queue_cap: usize,
+    /// Bounded drop-oldest lossy outbound queue capacity per connection (default 64).
+    pub lossy_queue_cap: usize,
+    /// Coalesced presence broadcast interval (default 50 ms = 20 Hz).
+    pub presence_tick: Duration,
+    /// Server WebSocket ping interval (default 20 s).
+    pub heartbeat_interval: Duration,
+    /// Maximum time without client pong before closing connection (default 60 s).
+    pub heartbeat_timeout: Duration,
+    /// Sustained `UPDATE` frames/s per connection (default 200).
+    pub update_rate_per_sec: u32,
+    /// Burst `UPDATE` frames per connection (default 400).
+    pub update_burst: u32,
+    /// Maximum malformed frame/update strikes before closing connection (default 5).
+    pub max_strikes: u32,
+    /// Bounded inbound command channel capacity per room actor.
+    pub room_command_queue_cap: usize,
+}
+
+impl Default for RoomConfig {
+    fn default() -> Self {
+        Self {
+            idle_timeout: Duration::from_secs(300),
+            max_connections_per_room: 50,
+            max_active_rooms: 10_000,
+            max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+            reliable_queue_cap: 256,
+            lossy_queue_cap: 64,
+            presence_tick: Duration::from_millis(50),
+            heartbeat_interval: Duration::from_secs(20),
+            heartbeat_timeout: Duration::from_secs(60),
+            update_rate_per_sec: 200,
+            update_burst: 400,
+            max_strikes: 5,
+            room_command_queue_cap: 1024,
+        }
+    }
+}
+
+/// Atomic strike counter shared between connection reader and room actor (`S-15`).
+#[derive(Debug)]
+pub struct StrikeCounter {
+    strikes: AtomicU32,
+    max_strikes: u32,
+}
+
+impl StrikeCounter {
+    /// Create a new strike counter closing on `max_strikes`.
+    pub fn new(max_strikes: u32) -> Arc<Self> {
+        Arc::new(Self {
+            strikes: AtomicU32::new(0),
+            max_strikes: max_strikes.max(1),
+        })
+    }
+
+    /// Increment the strike count and return `true` if the threshold was reached.
+    pub fn record_strike(&self) -> bool {
+        let count = self
+            .strikes
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        count >= self.max_strikes
+    }
+}
+
+/// Authenticated participant identity supplied by the WebSocket gateway on join.
+#[derive(Debug, Clone)]
+pub struct PeerIdentity {
+    /// Authenticated Inkroom user ID.
+    pub user_id: UserId,
+    /// User display name.
+    pub display_name: String,
+    /// Authorized board role.
+    pub role: Role,
+}
+
+/// Errors returned when attempting to join a board room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum JoinError {
+    /// Room already reached `max_connections_per_room` (`4429`).
+    #[error("room has reached maximum concurrent connections")]
+    RoomFull,
+    /// Room actor exited before processing the join.
+    #[error("room closed")]
+    RoomClosed,
+    /// Server reached `max_active_rooms` (`S-16`).
+    #[error("server room capacity reached")]
+    RegistryAtCapacity,
+}
+
+/// Live connection subscription returned on a successful room join.
+#[derive(Debug)]
+pub struct PeerSubscription {
+    /// Room-assigned ephemeral connection ID.
+    pub conn_id: u32,
+    /// Board ID.
+    pub board_id: BoardId,
+    /// Participant's board role.
+    pub role: Role,
+    /// Reliable outbound receiver (doc sync/updates + control).
+    pub reliable_rx: mpsc::Receiver<Bytes>,
+    /// Drop-oldest lossy outbound queue (presence + live strokes).
+    pub lossy_queue: Arc<LossyQueue>,
+    /// Shared disconnect signal.
+    pub disconnect: Arc<DisconnectSignal>,
+    /// Shared strike counter.
+    pub strikes: Arc<StrikeCounter>,
+    /// Handle back to the room actor.
+    pub room: RoomHandle,
+}
+
+/// Commands processed sequentially by a [`RoomActor`].
+#[derive(Debug)]
+pub enum RoomCommand {
+    /// Register a newly upgraded WebSocket peer.
+    Join {
+        /// Peer identity and role.
+        identity: PeerIdentity,
+        /// Reply channel delivering the peer's queues and handle.
+        reply: oneshot::Sender<Result<PeerSubscription, JoinError>>,
+    },
+    /// Remove a disconnected peer.
+    Leave {
+        /// Connection ID assigned at join.
+        conn_id: u32,
+    },
+    /// Process a decoded inbound binary frame from a connected peer.
+    InboundFrame {
+        /// Sender connection ID.
+        conn_id: u32,
+        /// Decoded frame.
+        frame: Frame,
+        /// Original raw WebSocket frame bytes for zero-copy fan-out.
+        raw: Bytes,
+    },
+    /// Disconnect all connections belonging to `user_id` (e.g. role revoked `4403`).
+    DisconnectUser {
+        /// Target user ID.
+        user_id: UserId,
+        /// WebSocket close reason.
+        reason: CloseReason,
+    },
+    /// Close the entire room immediately (e.g. board deleted `4404`).
+    CloseRoom {
+        /// WebSocket close reason.
+        reason: CloseReason,
+    },
+    /// Graceful server shutdown (`CONTROL server_restarting` + `1012`).
+    Shutdown,
+}
+
+/// Cheaply cloneable handle to a running room actor.
+#[derive(Debug, Clone)]
+pub struct RoomHandle {
+    board_id: BoardId,
+    cmd_tx: mpsc::Sender<RoomCommand>,
+}
+
+impl RoomHandle {
+    /// Board identifier owned by this room.
+    pub const fn board_id(&self) -> BoardId {
+        self.board_id
+    }
+
+    /// Whether the underlying room actor has stopped receiving commands.
+    pub fn is_closed(&self) -> bool {
+        self.cmd_tx.is_closed()
+    }
+
+    /// Send a command to the room actor.
+    pub async fn send(
+        &self,
+        cmd: RoomCommand,
+    ) -> Result<(), Box<mpsc::error::SendError<RoomCommand>>> {
+        self.cmd_tx.send(cmd).await.map_err(Box::new)
+    }
+
+    /// Attempt to send a command without awaiting, returning `true` if queued.
+    pub fn try_send(&self, cmd: RoomCommand) -> bool {
+        self.cmd_tx.try_send(cmd).is_ok()
+    }
+}
+
+#[derive(Debug)]
+struct RegisteredRoom {
+    instance_id: u64,
+    handle: RoomHandle,
+}
+
+/// Thread-safe registry mapping active [`BoardId`]s to [`RoomActor`] tasks.
+#[derive(Clone)]
+pub struct RoomRegistry {
+    config: RoomConfig,
+    rooms: Arc<Mutex<HashMap<BoardId, RegisteredRoom>>>,
+    next_instance_id: Arc<AtomicU64>,
+}
+
+impl RoomRegistry {
+    /// Create a new [`RoomRegistry`] with the supplied [`RoomConfig`].
+    pub fn new(config: RoomConfig) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            rooms: Arc::new(Mutex::new(HashMap::new())),
+            next_instance_id: Arc::new(AtomicU64::new(1)),
+        })
+    }
+
+    /// Return the configured [`RoomConfig`].
+    pub const fn config(&self) -> &RoomConfig {
+        &self.config
+    }
+
+    /// Return the count of currently registered active rooms.
+    pub fn active_rooms_count(&self) -> usize {
+        self.rooms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Look up an active room for `board_id` or spawn a new [`RoomActor`].
+    pub fn get_or_spawn(self: &Arc<Self>, board_id: BoardId) -> Result<RoomHandle, JoinError> {
+        let mut guard = self
+            .rooms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some(existing) = guard.get(&board_id)
+            && !existing.handle.is_closed()
+        {
+            return Ok(existing.handle.clone());
+        }
+
+        // Remove stale closed entry if present before counting capacity.
+        let _ = guard.remove(&board_id);
+        if guard.len() >= self.config.max_active_rooms {
+            return Err(JoinError::RegistryAtCapacity);
+        }
+
+        let instance_id = self.next_instance_id.fetch_add(1, Ordering::Relaxed);
+        let (cmd_tx, cmd_rx) = mpsc::channel(self.config.room_command_queue_cap);
+        let handle = RoomHandle { board_id, cmd_tx };
+        guard.insert(
+            board_id,
+            RegisteredRoom {
+                instance_id,
+                handle: handle.clone(),
+            },
+        );
+        metrics::set_rooms_active(guard.len());
+        drop(guard);
+
+        let actor = RoomActor::new(
+            board_id,
+            instance_id,
+            handle.clone(),
+            cmd_rx,
+            self.config.clone(),
+            Arc::clone(self),
+        );
+        tokio::spawn(actor.run());
+
+        Ok(handle)
+    }
+
+    /// Join `board_id`, retrying transparently if the room evicted concurrently.
+    pub async fn join(
+        self: &Arc<Self>,
+        board_id: BoardId,
+        identity: PeerIdentity,
+    ) -> Result<PeerSubscription, JoinError> {
+        for _ in 0..3 {
+            let handle = self.get_or_spawn(board_id)?;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if handle
+                .send(RoomCommand::Join {
+                    identity: identity.clone(),
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            match reply_rx.await {
+                Ok(Ok(sub)) => return Ok(sub),
+                Ok(Err(JoinError::RoomClosed)) | Err(_) => {}
+                Ok(Err(err)) => return Err(err),
+            }
+        }
+        Err(JoinError::RoomClosed)
+    }
+
+    /// Disconnect all active sockets for `user_id` in `board_id` if the room is active.
+    pub async fn disconnect_user(&self, board_id: BoardId, user_id: UserId, reason: CloseReason) {
+        let handle = {
+            let guard = self
+                .rooms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&board_id).map(|entry| entry.handle.clone())
+        };
+        if let Some(handle) = handle {
+            let _ = handle
+                .send(RoomCommand::DisconnectUser { user_id, reason })
+                .await;
+        }
+    }
+
+    /// Close an active room immediately (for example after board soft-delete `4404`).
+    pub async fn close_room(&self, board_id: BoardId, reason: CloseReason) {
+        let handle = {
+            let guard = self
+                .rooms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&board_id).map(|entry| entry.handle.clone())
+        };
+        if let Some(handle) = handle {
+            let _ = handle.send(RoomCommand::CloseRoom { reason }).await;
+        }
+    }
+
+    /// Gracefully shut down all active rooms (`CONTROL server_restarting` + `1012`).
+    pub async fn shutdown_all(&self) {
+        let handles: Vec<RoomHandle> = {
+            let guard = self
+                .rooms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.values().map(|e| e.handle.clone()).collect()
+        };
+        for handle in handles {
+            let _ = handle.send(RoomCommand::Shutdown).await;
+        }
+    }
+
+    fn try_evict(
+        &self,
+        board_id: BoardId,
+        instance_id: u64,
+        cmd_rx: &mut mpsc::Receiver<RoomCommand>,
+    ) -> bool {
+        let mut guard = self
+            .rooms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matches = guard
+            .get(&board_id)
+            .is_some_and(|entry| entry.instance_id == instance_id);
+        if !matches {
+            return true;
+        }
+        if !cmd_rx.is_empty() {
+            return false;
+        }
+        let _ = guard.remove(&board_id);
+        cmd_rx.close();
+        metrics::set_rooms_active(guard.len());
+        true
+    }
+
+    fn remove_on_exit(&self, board_id: BoardId, instance_id: u64) {
+        let mut guard = self
+            .rooms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(&board_id)
+            .is_some_and(|entry| entry.instance_id == instance_id)
+        {
+            let _ = guard.remove(&board_id);
+        }
+        metrics::set_rooms_active(guard.len());
+    }
+}
+
+struct PeerEntry {
+    user_id: UserId,
+    display_name: String,
+    color: String,
+    role: Role,
+    reliable_tx: mpsc::Sender<Bytes>,
+    lossy: Arc<LossyQueue>,
+    disconnect: Arc<DisconnectSignal>,
+    strikes: Arc<StrikeCounter>,
+    cursor: Option<(f32, f32, u8)>,
+}
+
+struct RoomActor {
+    board_id: BoardId,
+    instance_id: u64,
+    handle: RoomHandle,
+    cmd_rx: mpsc::Receiver<RoomCommand>,
+    config: RoomConfig,
+    registry: Arc<RoomRegistry>,
+    doc: Doc,
+    connections: HashMap<u32, PeerEntry>,
+    next_conn_id: u32,
+    presence_dirty: bool,
+    pending_joins: Vec<PresenceJoin>,
+    pending_leaves: Vec<u32>,
+    idle_since: Option<tokio::time::Instant>,
+}
+
+impl RoomActor {
+    fn new(
+        board_id: BoardId,
+        instance_id: u64,
+        handle: RoomHandle,
+        cmd_rx: mpsc::Receiver<RoomCommand>,
+        config: RoomConfig,
+        registry: Arc<RoomRegistry>,
+    ) -> Self {
+        // Garbage collection is explicitly enabled (`skip_gc: false`) per ARCHITECTURE.md §8.
+        let doc = Doc::with_options(Options {
+            skip_gc: false,
+            ..Options::default()
+        });
+        Self {
+            board_id,
+            instance_id,
+            handle,
+            cmd_rx,
+            config,
+            registry,
+            doc,
+            connections: HashMap::new(),
+            next_conn_id: 1,
+            presence_dirty: false,
+            pending_joins: Vec::new(),
+            pending_leaves: Vec::new(),
+            idle_since: Some(tokio::time::Instant::now()),
+        }
+    }
+
+    async fn run(mut self) {
+        let mut presence_interval = tokio::time::interval(self.config.presence_tick);
+        presence_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            let idle_deadline = self
+                .idle_since
+                .map(|since| since + self.config.idle_timeout);
+            let has_presence_work = !self.connections.is_empty()
+                && (self.presence_dirty
+                    || !self.pending_joins.is_empty()
+                    || !self.pending_leaves.is_empty());
+
+            tokio::select! {
+                biased;
+
+                maybe_cmd = self.cmd_rx.recv() => {
+                    let Some(cmd) = maybe_cmd else {
+                        break;
+                    };
+                    if self.handle_command(cmd) {
+                        break;
+                    }
+                }
+
+                _ = presence_interval.tick(), if has_presence_work => {
+                    self.flush_presence_batch();
+                }
+
+                () = sleep_until_opt(idle_deadline), if idle_deadline.is_some() => {
+                    if self.connections.is_empty()
+                        && self.registry.try_evict(self.board_id, self.instance_id, &mut self.cmd_rx)
+                    {
+                        tracing::debug!(board_id = %self.board_id, "evicted idle room actor");
+                        break;
+                    }
+                }
+            }
+        }
+
+        self.registry
+            .remove_on_exit(self.board_id, self.instance_id);
+    }
+
+    /// Returns `true` if the actor should terminate.
+    fn handle_command(&mut self, cmd: RoomCommand) -> bool {
+        match cmd {
+            RoomCommand::Join { identity, reply } => {
+                let res = self.handle_join(identity);
+                let _ = reply.send(res);
+                false
+            }
+            RoomCommand::Leave { conn_id } => {
+                self.remove_peer(conn_id, None);
+                false
+            }
+            RoomCommand::InboundFrame {
+                conn_id,
+                frame,
+                raw,
+            } => {
+                self.handle_inbound_frame(conn_id, frame, &raw);
+                false
+            }
+            RoomCommand::DisconnectUser { user_id, reason } => {
+                let matching: Vec<u32> = self
+                    .connections
+                    .iter()
+                    .filter(|(_, p)| p.user_id == user_id)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for conn_id in matching {
+                    self.remove_peer(conn_id, Some(reason));
+                }
+                false
+            }
+            RoomCommand::CloseRoom { reason } => {
+                let all: Vec<u32> = self.connections.keys().copied().collect();
+                for conn_id in all {
+                    self.remove_peer(conn_id, Some(reason));
+                }
+                true
+            }
+            RoomCommand::Shutdown => {
+                self.broadcast_control_and_close(
+                    ControlCode::ServerRestarting,
+                    "Server is restarting.",
+                    CloseReason::ServiceRestart,
+                );
+                true
+            }
+        }
+    }
+
+    fn allocate_conn_id(&mut self) -> u32 {
+        loop {
+            let candidate = self.next_conn_id;
+            self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
+            if !self.connections.contains_key(&candidate) {
+                return candidate;
+            }
+        }
+    }
+
+    fn handle_join(&mut self, identity: PeerIdentity) -> Result<PeerSubscription, JoinError> {
+        if self.connections.len() >= self.config.max_connections_per_room {
+            return Err(JoinError::RoomFull);
+        }
+
+        let conn_id = self.allocate_conn_id();
+        let color = CURSOR_COLORS[(conn_id as usize) % CURSOR_COLORS.len()].to_owned();
+        let (reliable_tx, reliable_rx) = mpsc::channel(self.config.reliable_queue_cap);
+        let lossy = LossyQueue::new(self.config.lossy_queue_cap);
+        let disconnect = DisconnectSignal::new();
+        let strikes = StrikeCounter::new(self.config.max_strikes);
+
+        // Snapshot existing peer joins & server state vector BEFORE mutating connections.
+        let initial_joins: Vec<PresenceJoin> = self
+            .connections
+            .iter()
+            .take(MAX_PRESENCE_JOINS)
+            .map(|(&id, peer)| PresenceJoin {
+                conn_id: id,
+                user_id: peer.user_id,
+                name: truncate_utf8(&peer.display_name, crate::protocol::MAX_PRESENCE_NAME_BYTES),
+                color: peer.color.clone(),
+            })
+            .collect();
+        let initial_cursors: Vec<PresenceCursor> = self
+            .connections
+            .iter()
+            .filter_map(|(&id, peer)| {
+                peer.cursor.map(|(x, y, tool)| PresenceCursor {
+                    conn_id: id,
+                    x,
+                    y,
+                    tool,
+                })
+            })
+            .take(MAX_PRESENCE_CURSORS)
+            .collect();
+
+        let sv_bytes = {
+            let txn = self.doc.transact();
+            txn.state_vector().encode_v1()
+        };
+        let sync_step1 = encode_raw_yjs_frame(FrameType::SyncStep1, &sv_bytes);
+        let _ = reliable_tx.try_send(sync_step1);
+        metrics::record_frame_out(FrameType::SyncStep1);
+
+        if !initial_joins.is_empty() || !initial_cursors.is_empty() {
+            let batch = Frame::PresenceBatch(PresenceBatch {
+                cursors: initial_cursors,
+                joins: initial_joins,
+                leaves: Vec::new(),
+            });
+            if let Ok(encoded) = batch.encode(self.config.max_frame_bytes) {
+                let _ = reliable_tx.try_send(encoded);
+                metrics::record_frame_out(FrameType::PresenceBatch);
+            }
+        }
+
+        let join_notice = PresenceJoin {
+            conn_id,
+            user_id: identity.user_id,
+            name: truncate_utf8(
+                &identity.display_name,
+                crate::protocol::MAX_PRESENCE_NAME_BYTES,
+            ),
+            color: color.clone(),
+        };
+
+        self.connections.insert(
+            conn_id,
+            PeerEntry {
+                user_id: identity.user_id,
+                display_name: identity.display_name,
+                color,
+                role: identity.role,
+                reliable_tx,
+                lossy: Arc::clone(&lossy),
+                disconnect: Arc::clone(&disconnect),
+                strikes: Arc::clone(&strikes),
+                cursor: None,
+            },
+        );
+        self.idle_since = None;
+        metrics::inc_connections_active();
+
+        if self.pending_joins.len() < MAX_PRESENCE_JOINS {
+            self.pending_joins.push(join_notice);
+        }
+
+        Ok(PeerSubscription {
+            conn_id,
+            board_id: self.board_id,
+            role: identity.role,
+            reliable_rx,
+            lossy_queue: lossy,
+            disconnect,
+            strikes,
+            room: self.handle.clone(),
+        })
+    }
+
+    fn remove_peer(&mut self, conn_id: u32, reason: Option<CloseReason>) {
+        if let Some(peer) = self.connections.remove(&conn_id) {
+            if let Some(r) = reason {
+                peer.disconnect.trigger(r);
+            }
+            peer.lossy.close();
+            metrics::dec_connections_active();
+            if self.pending_leaves.len() < MAX_PRESENCE_LEAVES {
+                self.pending_leaves.push(conn_id);
+            }
+            if self.connections.is_empty() {
+                self.idle_since = Some(tokio::time::Instant::now());
+            }
+        }
+    }
+
+    fn handle_inbound_frame(&mut self, conn_id: u32, frame: Frame, raw: &Bytes) {
+        let Some(sender_role) = self.connections.get(&conn_id).map(|p| p.role) else {
+            return;
+        };
+
+        match frame {
+            Frame::SyncStep1(sv_payload) => {
+                self.handle_sync_step1(conn_id, &sv_payload);
+            }
+            Frame::SyncStep2(update_payload) => {
+                self.handle_sync_step2(conn_id, sender_role, &update_payload);
+            }
+            Frame::Update(update_payload) => {
+                self.handle_update(conn_id, sender_role, &update_payload, raw);
+            }
+            Frame::PresenceLocal(presence) => {
+                self.handle_presence_local(conn_id, sender_role, presence);
+            }
+            Frame::LiveStroke(_) => {
+                self.handle_live_stroke(conn_id, sender_role, raw);
+            }
+            Frame::ControlAck(_) => {}
+            // Client must never send server-to-client frames (`PresenceBatch`, `Control`).
+            Frame::PresenceBatch(_) | Frame::Control(_) => {
+                self.record_peer_strike(conn_id);
+            }
+        }
+    }
+
+    fn handle_sync_step1(&mut self, conn_id: u32, sv_payload: &[u8]) {
+        let Ok(remote_sv) = decode_yjs_state_vector(sv_payload) else {
+            self.record_peer_strike(conn_id);
+            return;
+        };
+        let diff = {
+            let txn = self.doc.transact();
+            txn.encode_state_as_update_v1(&remote_sv)
+        };
+        let frame = encode_raw_yjs_frame(FrameType::SyncStep2, &diff);
+        self.send_reliable_to_peer(conn_id, frame, FrameType::SyncStep2);
+    }
+
+    fn handle_sync_step2(&mut self, conn_id: u32, sender_role: Role, update_payload: &[u8]) {
+        let Ok(update) = decode_yjs_update(update_payload) else {
+            self.record_peer_strike(conn_id);
+            return;
+        };
+        // Empty Yjs V1 update (`[0, 0]`) means client had no missing changes to send.
+        if update_payload == [0, 0] {
+            return;
+        }
+        if !can(sender_role, Action::EditContent) {
+            metrics::record_viewer_write_dropped();
+            self.send_control_to_peer(
+                conn_id,
+                ControlCode::ReadOnly,
+                "Viewers have read-only access to this board.",
+            );
+            return;
+        }
+
+        if !self.apply_update(update) {
+            self.record_peer_strike(conn_id);
+            return;
+        }
+        let fanout = encode_raw_yjs_frame(FrameType::Update, update_payload);
+        self.fanout_reliable_except(conn_id, &fanout, FrameType::Update);
+    }
+
+    fn handle_update(
+        &mut self,
+        conn_id: u32,
+        sender_role: Role,
+        update_payload: &[u8],
+        raw: &Bytes,
+    ) {
+        if !can(sender_role, Action::EditContent) {
+            metrics::record_viewer_write_dropped();
+            self.send_control_to_peer(
+                conn_id,
+                ControlCode::ReadOnly,
+                "Viewers have read-only access to this board.",
+            );
+            return;
+        }
+        let Ok(update) = decode_yjs_update(update_payload) else {
+            self.record_peer_strike(conn_id);
+            return;
+        };
+        if !self.apply_update(update) {
+            self.record_peer_strike(conn_id);
+            return;
+        }
+        self.fanout_reliable_except(conn_id, raw, FrameType::Update);
+    }
+
+    fn handle_presence_local(&mut self, conn_id: u32, sender_role: Role, presence: PresenceLocal) {
+        if !can(sender_role, Action::SendPresence) {
+            return;
+        }
+        if let Some(peer) = self.connections.get_mut(&conn_id) {
+            peer.cursor = Some((presence.x, presence.y, presence.tool));
+            self.presence_dirty = true;
+        }
+    }
+
+    fn handle_live_stroke(&mut self, conn_id: u32, sender_role: Role, raw: &Bytes) {
+        if !can(sender_role, Action::EditContent) {
+            metrics::record_viewer_write_dropped();
+            self.send_control_to_peer(
+                conn_id,
+                ControlCode::ReadOnly,
+                "Viewers have read-only access to this board.",
+            );
+            return;
+        }
+        for (&peer_id, peer) in &self.connections {
+            if peer_id == conn_id {
+                continue;
+            }
+            if peer.lossy.push_drop_oldest(raw.clone()) {
+                metrics::record_lossy_drop();
+            }
+            metrics::record_frame_out(FrameType::LiveStroke);
+        }
+    }
+
+    fn apply_update(&mut self, update: yrs::Update) -> bool {
+        let start = Instant::now();
+        let res = {
+            let mut txn = self.doc.transact_mut();
+            txn.apply_update(update)
+        };
+        metrics::record_update_apply(start.elapsed());
+        if let Err(err) = res {
+            tracing::debug!(board_id = %self.board_id, error = %err, "failed to apply yjs update");
+            return false;
+        }
+        true
+    }
+
+    fn record_peer_strike(&mut self, conn_id: u32) {
+        let reached = self
+            .connections
+            .get(&conn_id)
+            .is_some_and(|p| p.strikes.record_strike());
+        if reached {
+            self.remove_peer(conn_id, Some(CloseReason::ProtocolError));
+        }
+    }
+
+    fn send_control_to_peer(&mut self, conn_id: u32, code: ControlCode, detail: &str) {
+        let frame = Frame::Control(ControlMessage {
+            code,
+            detail: detail.to_owned(),
+        });
+        if let Ok(bytes) = frame.encode(self.config.max_frame_bytes) {
+            self.send_reliable_to_peer(conn_id, bytes, FrameType::Control);
+        }
+    }
+
+    fn send_reliable_to_peer(&mut self, conn_id: u32, frame: Bytes, frame_type: FrameType) {
+        let overflowed = match self.connections.get(&conn_id) {
+            Some(peer) => match peer.reliable_tx.try_send(frame) {
+                Ok(()) => {
+                    metrics::record_frame_out(frame_type);
+                    false
+                }
+                Err(_) => true,
+            },
+            None => false,
+        };
+        if overflowed {
+            metrics::record_backpressure_disconnect();
+            self.remove_peer(conn_id, Some(CloseReason::Backpressure));
+        }
+    }
+
+    fn fanout_reliable_except(
+        &mut self,
+        sender_conn_id: u32,
+        frame: &Bytes,
+        frame_type: FrameType,
+    ) {
+        let mut overflowed = Vec::new();
+        let mut delivered = 0_usize;
+
+        for (&peer_id, peer) in &self.connections {
+            if peer_id == sender_conn_id {
+                continue;
+            }
+            match peer.reliable_tx.try_send(frame.clone()) {
+                Ok(()) => {
+                    metrics::record_frame_out(frame_type);
+                    delivered += 1;
+                }
+                Err(_) => overflowed.push(peer_id),
+            }
+        }
+
+        metrics::record_broadcast_fanout(delivered);
+
+        for slow_id in overflowed {
+            metrics::record_backpressure_disconnect();
+            self.remove_peer(slow_id, Some(CloseReason::Backpressure));
+        }
+    }
+
+    fn flush_presence_batch(&mut self) {
+        let cursors: Vec<PresenceCursor> = if self.presence_dirty {
+            self.connections
+                .iter()
+                .filter_map(|(&id, peer)| {
+                    peer.cursor.map(|(x, y, tool)| PresenceCursor {
+                        conn_id: id,
+                        x,
+                        y,
+                        tool,
+                    })
+                })
+                .take(MAX_PRESENCE_CURSORS)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.presence_dirty = false;
+
+        let joins = std::mem::take(&mut self.pending_joins);
+        let leaves = std::mem::take(&mut self.pending_leaves);
+
+        if cursors.is_empty() && joins.is_empty() && leaves.is_empty() {
+            return;
+        }
+
+        let batch = Frame::PresenceBatch(PresenceBatch {
+            cursors,
+            joins,
+            leaves,
+        });
+        let Ok(encoded) = batch.encode(self.config.max_frame_bytes) else {
+            return;
+        };
+
+        for peer in self.connections.values() {
+            if peer.lossy.push_drop_oldest(encoded.clone()) {
+                metrics::record_lossy_drop();
+            }
+            metrics::record_frame_out(FrameType::PresenceBatch);
+        }
+    }
+
+    fn broadcast_control_and_close(
+        &mut self,
+        code: ControlCode,
+        detail: &str,
+        reason: CloseReason,
+    ) {
+        let encoded = Frame::Control(ControlMessage {
+            code,
+            detail: detail.to_owned(),
+        })
+        .encode(self.config.max_frame_bytes)
+        .ok();
+
+        let ids: Vec<u32> = self.connections.keys().copied().collect();
+        for conn_id in ids {
+            if let Some(bytes) = &encoded
+                && let Some(peer) = self.connections.get(&conn_id)
+                && peer.reliable_tx.try_send(bytes.clone()).is_ok()
+            {
+                metrics::record_frame_out(FrameType::Control);
+            }
+            self.remove_peer(conn_id, Some(reason));
+        }
+    }
+}
+
+async fn sleep_until_opt(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn truncate_utf8(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    input[..end].to_owned()
+}

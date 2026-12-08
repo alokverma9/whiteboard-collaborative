@@ -4,7 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod connection;
+pub mod metrics;
 pub mod protocol;
+pub mod queues;
+pub mod room;
 mod yjs_guard;
 
 /// Returns the core domain version wired into the realtime crate.

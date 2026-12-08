@@ -65,11 +65,20 @@ export interface LiveStrokeFrame {
   readonly style: LiveStrokeStyle | null;
 }
 
+export interface PresenceLocal {
+  readonly clientSeq: number;
+  readonly x: number;
+  readonly y: number;
+  readonly tool: number;
+  readonly selectionHash: number;
+}
+
 export interface PresenceCursor {
   readonly connId: number;
   readonly x: number;
   readonly y: number;
   readonly tool: number;
+  readonly selectionHash: number;
 }
 
 export interface PresenceJoin {
@@ -244,6 +253,41 @@ export function encodeUpdate(
   return encodeRawYjsFrame(FrameType.Update, update, maxFrameBytes);
 }
 
+export function encodePresenceLocal(
+  msg: PresenceLocal,
+  maxFrameBytes = DEFAULT_MAX_FRAME_BYTES,
+): Uint8Array<ArrayBuffer> | null {
+  if (
+    !Number.isSafeInteger(msg.clientSeq) ||
+    msg.clientSeq < 0 ||
+    !Number.isFinite(msg.x) ||
+    !Number.isFinite(msg.y)
+  ) {
+    return null;
+  }
+
+  const seqBytes: number[] = [];
+  writeVarUint(msg.clientSeq, seqBytes);
+  const totalLen = 1 + seqBytes.length + 4 + 4 + 1 + 4;
+  if (totalLen > maxFrameBytes) {
+    return null;
+  }
+
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer);
+  out[0] = FrameType.PresenceLocal;
+  out.set(seqBytes, 1);
+  let offset = 1 + seqBytes.length;
+  view.setFloat32(offset, msg.x, false);
+  offset += 4;
+  view.setFloat32(offset, msg.y, false);
+  offset += 4;
+  view.setUint8(offset, msg.tool & 0xff);
+  offset += 1;
+  view.setUint32(offset, msg.selectionHash >>> 0, false);
+  return out;
+}
+
 export function encodeLiveStroke(
   frame: LiveStrokeFrame,
   maxFrameBytes = DEFAULT_MAX_FRAME_BYTES,
@@ -324,7 +368,7 @@ export function encodeLiveStroke(
 
 function decodePresenceBatch(r: BinaryReader): PresenceBatch | null {
   const cursorCount = r.readBoundedCount(MAX_PRESENCE_CURSORS);
-  if (cursorCount === null || r.remaining() < cursorCount * 13) return null;
+  if (cursorCount === null || r.remaining() < cursorCount * 17) return null;
 
   const cursors: PresenceCursor[] = [];
   for (let i = 0; i < cursorCount; i += 1) {
@@ -332,8 +376,11 @@ function decodePresenceBatch(r: BinaryReader): PresenceBatch | null {
     const x = r.readFiniteF32();
     const y = r.readFiniteF32();
     const tool = r.readU8();
-    if (connId === null || x === null || y === null || tool === null) return null;
-    cursors.push({ connId, x, y, tool });
+    const selectionHash = r.readU32();
+    if (connId === null || x === null || y === null || tool === null || selectionHash === null) {
+      return null;
+    }
+    cursors.push({ connId, x, y, tool, selectionHash });
   }
 
   const joinCount = r.readBoundedCount(MAX_PRESENCE_JOINS);

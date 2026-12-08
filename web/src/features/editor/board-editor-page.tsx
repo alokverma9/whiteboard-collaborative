@@ -1,9 +1,10 @@
 import { Eye, Grid3x3, HelpCircle, Minus, Plus } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams } from "react-router";
 import { z } from "zod";
 import { NotFoundPage } from "../../app/not-found-page";
 import { ErrorBanner } from "../../components/error-banner";
+import { AvatarStack } from "../../components/ui/avatar";
 import { useOptionalToast } from "../../components/ui/toast-context";
 import { Tooltip } from "../../components/ui/tooltip";
 import { useOptionalApi } from "../../lib/api/api-context";
@@ -12,6 +13,7 @@ import { useAuthSession } from "../../lib/auth/auth-context";
 import { EDITOR_CONTENT, ERROR_CONTENT } from "../../lib/content/strings";
 import type { BoardObject, StickyObject, TextObject, ZOrderDirection } from "../../lib/crdt";
 import { BoardWsProvider, type ConnectionStatus, type WebSocketLike } from "../../lib/ws";
+import { PresenceSendThrottler, presenceColorForUser, type RemotePeerInfo } from "../presence";
 import { BoardController } from "./canvas-controller";
 import { ConnectionStatusChip } from "./connection-status-chip";
 import { useEditorStore, type ToolId } from "./editor-store";
@@ -55,7 +57,7 @@ export function BoardEditorPage({
 }: BoardEditorPageProps = {}) {
   const { id } = useParams();
   const parsedId = BoardIdParamSchema.safeParse(id);
-  const { userId } = useAuthSession();
+  const { userId, displayName, avatarUrl } = useAuthSession();
   const apiClient = useOptionalApi();
   const toast = useOptionalToast();
 
@@ -74,6 +76,12 @@ export function BoardEditorPage({
   const [localReadOnlyPreview, setLocalReadOnlyPreview] = useState(false);
   const [serverReadOnly, setServerReadOnly] = useState(false);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus | null>(null);
+  const [remoteCollaborators, setRemoteCollaborators] = useState<readonly RemotePeerInfo[]>([]);
+  const [localPresenceUser, setLocalPresenceUser] = useState<{
+    readonly id: string;
+    readonly name: string;
+    readonly avatarUrl: string | null;
+  } | null>(null);
   const [fatalBoardError, setFatalBoardError] = useState<unknown>(null);
 
   const effectiveReadOnly = readOnly ?? (serverReadOnly || localReadOnlyPreview);
@@ -106,6 +114,8 @@ export function BoardEditorPage({
     }
 
     setServerReadOnly(false);
+    setRemoteCollaborators([]);
+    setLocalPresenceUser(null);
     setFatalBoardError(null);
     useEditorStore.getState().resetForBoard(readOnly ?? false);
     let controller: BoardController | null = null;
@@ -138,6 +148,9 @@ export function BoardEditorPage({
         state.editingObjectId !== prev.editingObjectId
       ) {
         syncUiOverlays();
+      }
+      if (state.selectedIds !== prev.selectedIds || state.tool !== prev.tool) {
+        controller.emitCurrentPresence();
       }
     });
 
@@ -196,6 +209,7 @@ export function BoardEditorPage({
     canvas.addEventListener("wheel", onWheel, { passive: false });
 
     let provider: BoardWsProvider | null = null;
+    let presenceThrottler: PresenceSendThrottler | null = null;
     const metaAbort = new AbortController();
 
     if (apiClient !== null) {
@@ -226,9 +240,57 @@ export function BoardEditorPage({
         ...(createWebSocket !== undefined ? { createWebSocket } : {}),
         onStatusChange: (status) => {
           setConnectionStatus(status);
+          if (status === "connected") {
+            useEditorStore
+              .getState()
+              .announce(
+                EDITOR_CONTENT.announcements.connectionStatusChanged(
+                  EDITOR_CONTENT.statusChip.connected,
+                ),
+              );
+          } else if (
+            status === "reconnecting" ||
+            status === "offline" ||
+            status === "disconnected"
+          ) {
+            presenceThrottler?.resetSequence();
+            if (controller.clearPresence()) {
+              setRemoteCollaborators([]);
+            }
+            if (status === "reconnecting") {
+              useEditorStore
+                .getState()
+                .announce(
+                  EDITOR_CONTENT.announcements.connectionStatusChanged(
+                    EDITOR_CONTENT.statusChip.reconnecting,
+                  ),
+                );
+            } else if (status === "offline") {
+              useEditorStore
+                .getState()
+                .announce(
+                  EDITOR_CONTENT.announcements.connectionStatusChanged(
+                    EDITOR_CONTENT.statusChip.offline,
+                  ),
+                );
+            }
+          }
         },
         onLiveStroke: (frame) => {
           controller.applyRemoteLiveStroke(frame);
+        },
+        onPresenceBatch: (batch) => {
+          const res = controller.applyPresenceBatch(batch);
+          if (res.peersChanged) {
+            setRemoteCollaborators(controller.getRemoteCollaborators());
+          }
+          const messages = [
+            ...res.joinedNames.map((name) => EDITOR_CONTENT.announcements.userJoined(name)),
+            ...res.leftNames.map((name) => EDITOR_CONTENT.announcements.userLeft(name)),
+          ];
+          if (messages.length > 0) {
+            useEditorStore.getState().announce(messages.join(" "));
+          }
         },
         onControl: (msg) => {
           if (msg.code === "read_only") {
@@ -238,6 +300,7 @@ export function BoardEditorPage({
           } else if (msg.code === "role_changed") {
             void syncBoardRole();
           } else if (msg.code === "limit_reached") {
+            useEditorStore.getState().announce(EDITOR_CONTENT.announcements.limitReached);
             toastRef.current?.pushToast({
               title: ERROR_CONTENT.objectLimitReached,
               variant: "error",
@@ -274,20 +337,43 @@ export function BoardEditorPage({
         },
       });
       providerRef.current = provider;
+      presenceThrottler = new PresenceSendThrottler((msg) => {
+        provider?.sendPresenceLocal(msg);
+      });
       controller.setLiveStrokeEmitter((frame) => {
         provider?.sendLiveStroke(frame);
+      });
+      controller.setLocalPresenceEmitter((input) => {
+        presenceThrottler?.push(input);
       });
       setConnectionStatus(provider.getStatus());
       provider.connect();
       void syncBoardRole();
+      void apiClient
+        .getMe(metaAbort.signal)
+        .then((me) => {
+          if (metaAbort.signal.aborted) return;
+          setLocalPresenceUser({
+            id: me.id,
+            name: me.displayName,
+            avatarUrl: me.avatarUrl,
+          });
+        })
+        .catch(() => {
+          // Non-fatal fallback to auth session metadata when /me is unavailable.
+        });
     }
 
     return () => {
       metaAbort.abort();
       controller.setLiveStrokeEmitter(null);
+      controller.setLocalPresenceEmitter(null);
+      presenceThrottler?.dispose();
       provider?.dispose();
       providerRef.current = null;
       setConnectionStatus(null);
+      setRemoteCollaborators([]);
+      setLocalPresenceUser(null);
       unsubscribeStore();
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
@@ -510,6 +596,33 @@ export function BoardEditorPage({
     }
   }, []);
 
+  const avatarUsers = useMemo(() => {
+    const out: { id: string; name: string; avatarUrl?: string | null; color?: string }[] = [];
+    const seenIds = new Set<string>();
+    const selfId = localPresenceUser?.id ?? userId;
+    if (connectionStatus === "connected" && selfId !== null) {
+      seenIds.add(selfId);
+      out.push({
+        id: selfId,
+        name: localPresenceUser?.name ?? displayName ?? EDITOR_CONTENT.presenceSelfFallback,
+        avatarUrl: localPresenceUser?.avatarUrl ?? avatarUrl,
+        color: presenceColorForUser(selfId),
+      });
+    }
+    for (const peer of remoteCollaborators) {
+      if (seenIds.has(peer.userId)) {
+        continue;
+      }
+      seenIds.add(peer.userId);
+      out.push({
+        id: peer.userId,
+        name: peer.name,
+        color: peer.color,
+      });
+    }
+    return out;
+  }, [connectionStatus, localPresenceUser, userId, displayName, avatarUrl, remoteCollaborators]);
+
   if (!parsedId.success) {
     return <NotFoundPage />;
   }
@@ -581,6 +694,12 @@ export function BoardEditorPage({
       </div>
 
       <div className="pointer-events-auto absolute top-3 right-3 z-10 flex items-center gap-1 rounded-lg border border-hairline bg-surface-1 p-1 shadow-[var(--menu-shadow)]">
+        {avatarUsers.length > 0 && (
+          <div className="px-1.5" data-testid="presence-avatar-stack">
+            <AvatarStack users={avatarUsers} maxVisible={4} />
+          </div>
+        )}
+
         {connectionStatus !== null && (
           <div className="px-1">
             <ConnectionStatusChip status={connectionStatus} />

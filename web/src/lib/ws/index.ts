@@ -19,6 +19,7 @@ export {
   MAX_LIVE_STROKE_POINTS,
   decodeFrame,
   encodeLiveStroke,
+  encodePresenceLocal,
   encodeSyncStep1,
   encodeSyncStep2,
   encodeUpdate,
@@ -31,5 +32,6 @@ export {
   type PresenceBatch,
   type PresenceCursor,
   type PresenceJoin,
+  type PresenceLocal,
   type StrokeDelta,
 } from "./protocol";

@@ -1,9 +1,11 @@
 import type { BoardObject } from "../crdt/schema";
 import {
+  getObjectBBox,
   getResizeHandles,
   getSelectionRect,
   getVisibleWorldBounds,
   resolveStrokeWorldPoints,
+  worldToScreen,
   type Camera,
   type Rect,
 } from "../geometry";
@@ -26,6 +28,24 @@ export interface RemoteLiveStrokeDraft {
   readonly points: readonly Point[];
   readonly color: string;
   readonly width: number;
+}
+
+export interface RemoteCursorOverlay {
+  readonly connId: number;
+  readonly name: string;
+  readonly color: string;
+  readonly labelTextColor: "#ffffff" | "#000000";
+  readonly x: number;
+  readonly y: number;
+  readonly opacity: number;
+  readonly showLabel: boolean;
+}
+
+export interface RemoteSelectionOverlay {
+  readonly object: BoardObject;
+  readonly name: string;
+  readonly color: string;
+  readonly labelTextColor: "#ffffff" | "#000000";
 }
 
 export type EphemeralDraft =
@@ -59,6 +79,9 @@ export interface RenderSceneState {
   readonly marqueeRect: Rect | null;
   readonly draft: EphemeralDraft | null;
   readonly remoteLiveStrokes?: readonly RemoteLiveStrokeDraft[];
+  readonly remoteCursors?: readonly RemoteCursorOverlay[];
+  readonly remoteSelections?: readonly RemoteSelectionOverlay[];
+  readonly keepAnimating?: boolean;
   readonly maxDrawnObjectsPerFrame?: number;
   readonly maxFrameDrawMs?: number;
   readonly showGrid: boolean;
@@ -520,6 +543,22 @@ export class BoardRenderer {
       drawDraft(ctx, state.draft, theme);
     }
 
+    if (state.remoteSelections !== undefined && state.remoteSelections.length > 0) {
+      const invZoom = 1 / state.camera.zoom;
+      const pad = 3 * invZoom;
+      ctx.lineWidth = 1.5 * invZoom;
+      for (const sel of state.remoteSelections) {
+        const bbox = getObjectBBox(sel.object);
+        ctx.strokeStyle = sel.color;
+        ctx.strokeRect(
+          bbox.minX - pad,
+          bbox.minY - pad,
+          bbox.maxX - bbox.minX + pad * 2,
+          bbox.maxY - bbox.minY + pad * 2,
+        );
+      }
+    }
+
     if (selectedObjects.length > 0) {
       drawSelectionOverlay(ctx, selectedObjects, state.camera, theme);
     }
@@ -544,6 +583,24 @@ export class BoardRenderer {
     }
 
     ctx.restore();
+
+    if (state.remoteSelections !== undefined && state.remoteSelections.length > 0) {
+      drawRemoteSelectionTags(ctx, state.remoteSelections, state.camera, theme);
+    }
+    if (state.remoteCursors !== undefined && state.remoteCursors.length > 0) {
+      drawRemoteCursors(
+        ctx,
+        state.remoteCursors,
+        state.camera,
+        this.viewportWidth,
+        this.viewportHeight,
+        theme,
+      );
+    }
+    if (state.keepAnimating === true) {
+      this.markDirty();
+    }
+
     this.lastRenderMs = performance.now() - start;
     return this.lastRenderMs;
   }
@@ -558,5 +615,114 @@ export class BoardRenderer {
         this.renderNow();
       }
     });
+  }
+}
+
+function drawRoundedPill(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  ctx.beginPath();
+  ctx.roundRect(x, y, w, h, r);
+}
+
+function drawRemoteSelectionTags(
+  ctx: CanvasRenderingContext2D,
+  selections: readonly RemoteSelectionOverlay[],
+  camera: Camera,
+  theme: CanvasThemeColors,
+): void {
+  ctx.save();
+  ctx.font = `500 11px ${theme.fontSans}`;
+  ctx.textBaseline = "middle";
+  for (const sel of selections) {
+    if (sel.name.length === 0) {
+      continue;
+    }
+    const bbox = getObjectBBox(sel.object);
+    const topLeft = worldToScreen(camera, bbox.minX, bbox.minY);
+    const padX = 6;
+    const pillH = 18;
+    const textW = ctx.measureText(sel.name).width;
+    const pillW = textW + padX * 2;
+    const pillX = topLeft.x - 3;
+    const pillY = topLeft.y - 3 - pillH - 2;
+
+    drawRoundedPill(ctx, pillX, pillY, pillW, pillH, 4);
+    ctx.fillStyle = sel.color;
+    ctx.fill();
+
+    ctx.fillStyle = sel.labelTextColor;
+    ctx.fillText(sel.name, pillX + padX, pillY + pillH / 2);
+  }
+  ctx.restore();
+}
+
+function drawRemoteCursors(
+  ctx: CanvasRenderingContext2D,
+  cursors: readonly RemoteCursorOverlay[],
+  camera: Camera,
+  viewportW: number,
+  viewportH: number,
+  theme: CanvasThemeColors,
+): void {
+  const edgeStroke = theme.isDark ? "#121316" : "#ffffff";
+  for (const cursor of cursors) {
+    if (cursor.opacity <= 0.01) {
+      continue;
+    }
+    const screen = worldToScreen(camera, cursor.x, cursor.y);
+    if (
+      screen.x < -160 ||
+      screen.y < -80 ||
+      screen.x > viewportW + 160 ||
+      screen.y > viewportH + 80
+    ) {
+      continue;
+    }
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, cursor.opacity));
+
+    ctx.beginPath();
+    ctx.moveTo(screen.x, screen.y);
+    ctx.lineTo(screen.x, screen.y + 16);
+    ctx.lineTo(screen.x + 4.5, screen.y + 12.5);
+    ctx.lineTo(screen.x + 8.5, screen.y + 19.5);
+    ctx.lineTo(screen.x + 10.8, screen.y + 18.3);
+    ctx.lineTo(screen.x + 6.8, screen.y + 11.3);
+    ctx.lineTo(screen.x + 12, screen.y + 11.3);
+    ctx.closePath();
+
+    ctx.fillStyle = cursor.color;
+    ctx.fill();
+    ctx.lineWidth = 1.5;
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = edgeStroke;
+    ctx.stroke();
+
+    if (cursor.showLabel && cursor.name.length > 0) {
+      ctx.font = `500 12px ${theme.fontSans}`;
+      ctx.textBaseline = "middle";
+      const padX = 7;
+      const pillH = 20;
+      const textW = ctx.measureText(cursor.name).width;
+      const pillW = textW + padX * 2;
+      const pillX = screen.x + 12;
+      const pillY = screen.y + 15;
+
+      drawRoundedPill(ctx, pillX, pillY, pillW, pillH, 6);
+      ctx.fillStyle = cursor.color;
+      ctx.fill();
+
+      ctx.fillStyle = cursor.labelTextColor;
+      ctx.fillText(cursor.name, pillX + padX, pillY + pillH / 2);
+    }
+
+    ctx.restore();
   }
 }

@@ -42,6 +42,7 @@ import {
   MAX_REMOTE_LIVE_STROKES_PER_FRAME,
   type EphemeralDraft,
   type RemoteLiveStrokeDraft,
+  type RemoteSelectionOverlay,
   type RenderSceneState,
 } from "../../lib/render";
 import {
@@ -49,8 +50,19 @@ import {
   LIVE_STROKE_FLAG_START,
   MAX_LIVE_STROKE_POINTS,
   type LiveStrokeFrame,
+  type PresenceBatch,
   type StrokeDelta,
 } from "../../lib/ws";
+import {
+  CROWDED_PEER_THRESHOLD,
+  PresenceManager,
+  hashObjectId,
+  hashSelectionIds,
+  toolToWireCode,
+  type LocalPresenceInput,
+  type PresenceApplyResult,
+  type RemotePeerInfo,
+} from "../presence";
 import { useEditorStore } from "./editor-store";
 import { findTopObjectAtPoint } from "./hit-testing";
 
@@ -270,9 +282,11 @@ export class BoardController {
   private readonly onObjectsChanged?: () => void;
 
   private objects: readonly BoardObject[] = [];
+  private objectHashMap = new Map<number, BoardObject>();
   private knownObjectIds = new Set<string>();
   private readonly transformOverrides = new Map<string, Rect>();
   private readonly remoteLiveStrokes = new Map<number, RemoteLiveStrokeEntry>();
+  private readonly presenceManager = new PresenceManager();
   private readonly activePointers = new Map<number, Point>();
   private gesture: ActiveGesture | null = null;
   private draft: EphemeralDraft | null = null;
@@ -280,8 +294,12 @@ export class BoardController {
   private viewportWidth = 0;
   private viewportHeight = 0;
   private lastRejectedCount = 0;
+  private lastPointerScreen: Point | null = null;
+  private lastCursorWorld: Point | null = null;
   private liveStrokeEmitter: ((frame: LiveStrokeFrame) => void) | null = null;
+  private localPresenceEmitter: ((input: LocalPresenceInput) => void) | null = null;
   private liveCleanupTimer: ReturnType<typeof setTimeout> | null = null;
+  private presenceFadeTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
   private readonly handleDocUpdate = (): void => {
@@ -333,7 +351,12 @@ export class BoardController {
       clearTimeout(this.liveCleanupTimer);
       this.liveCleanupTimer = null;
     }
+    if (this.presenceFadeTimer !== null) {
+      clearTimeout(this.presenceFadeTimer);
+      this.presenceFadeTimer = null;
+    }
     this.remoteLiveStrokes.clear();
+    this.presenceManager.clear();
     this.doc.off("afterTransaction", this.handleDocUpdate);
     this.undoManager.off("stack-item-added", this.handleUndoChange);
     this.undoManager.off("stack-item-popped", this.handleUndoChange);
@@ -344,6 +367,51 @@ export class BoardController {
 
   setLiveStrokeEmitter(emitter: ((frame: LiveStrokeFrame) => void) | null): void {
     this.liveStrokeEmitter = emitter;
+  }
+
+  setLocalPresenceEmitter(emitter: ((input: LocalPresenceInput) => void) | null): void {
+    this.localPresenceEmitter = emitter;
+  }
+
+  emitCurrentPresence(): void {
+    if (this.disposed || this.localPresenceEmitter === null || this.lastCursorWorld === null) {
+      return;
+    }
+    const state = useEditorStore.getState();
+    this.localPresenceEmitter({
+      x: this.lastCursorWorld.x,
+      y: this.lastCursorWorld.y,
+      tool: toolToWireCode(state.tool),
+      selectionHash: hashSelectionIds(state.selectedIds),
+    });
+  }
+
+  applyPresenceBatch(batch: PresenceBatch): PresenceApplyResult {
+    const result = this.presenceManager.applyBatch(batch, Date.now());
+    if (result.visualsChanged) {
+      this.renderer.markDirty();
+    }
+    return result;
+  }
+
+  clearPresence(): boolean {
+    if (this.presenceFadeTimer !== null) {
+      clearTimeout(this.presenceFadeTimer);
+      this.presenceFadeTimer = null;
+    }
+    const changed = this.presenceManager.clear();
+    if (changed) {
+      this.renderer.markDirty();
+    }
+    return changed;
+  }
+
+  getRemoteCollaborators(): readonly RemotePeerInfo[] {
+    return this.presenceManager.getCollaborators();
+  }
+
+  getRemoteCursorCount(): number {
+    return this.presenceManager.getPeerCount();
   }
 
   getRemoteLiveStrokes(): readonly RemoteLiveStrokeDraft[] {
@@ -655,6 +723,7 @@ export class BoardController {
     if (this.disposed) return;
     const screen = this.getLocalScreenPoint(e);
     this.activePointers.set(e.pointerId, screen);
+    this.recordLocalPointerScreen(screen);
 
     try {
       this.canvas.setPointerCapture(e.pointerId);
@@ -808,6 +877,10 @@ export class BoardController {
       return;
     }
     this.activePointers.set(e.pointerId, screen);
+    this.recordLocalPointerScreen(screen);
+    if (this.presenceManager.getPeerCount() > CROWDED_PEER_THRESHOLD) {
+      this.renderer.markDirty();
+    }
 
     const gesture = this.gesture;
     if (gesture === null || gesture.pointerId !== e.pointerId) {
@@ -1267,6 +1340,11 @@ export class BoardController {
     const { valid, rejectedCount } = readAllObjects(this.doc);
     this.lastRejectedCount = rejectedCount;
     this.objects = valid;
+    const nextHashMap = new Map<number, BoardObject>();
+    for (const obj of valid) {
+      nextHashMap.set(hashObjectId(obj.id), obj);
+    }
+    this.objectHashMap = nextHashMap;
     this.spatialIndex.rebuild(valid);
     const activeIds = new Set(valid.map((o) => o.id));
     this.renderer.pruneCache(activeIds);
@@ -1439,16 +1517,46 @@ export class BoardController {
   private getRenderSceneState(): RenderSceneState {
     const state = useEditorStore.getState();
     let renderObjects = this.objects;
+    let overrideHashMap: Map<number, BoardObject> | null = null;
 
     if (this.transformOverrides.size > 0) {
+      overrideHashMap = new Map<number, BoardObject>();
       renderObjects = this.objects.map((obj) => {
         const override = this.transformOverrides.get(obj.id);
-        return override !== undefined ? { ...obj, ...override } : obj;
+        const resolved = override !== undefined ? { ...obj, ...override } : obj;
+        overrideHashMap?.set(hashObjectId(resolved.id), resolved);
+        return resolved;
       });
     }
 
     const remoteLiveStrokes =
       this.remoteLiveStrokes.size > 0 ? this.getRemoteLiveStrokes() : undefined;
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const presenceSnapshot = this.presenceManager.stepAndCollectRenderState(
+      Date.now(),
+      reducedMotion,
+      state.camera,
+      this.lastPointerScreen,
+    );
+    this.schedulePresenceFade(presenceSnapshot.nextFadeDelayMs);
+
+    const lookupMap = overrideHashMap ?? this.objectHashMap;
+    const remoteSelections: RemoteSelectionOverlay[] = [];
+    for (const sel of presenceSnapshot.selections) {
+      const obj = lookupMap.get(sel.objectHash);
+      if (obj !== undefined) {
+        remoteSelections.push({
+          object: obj,
+          name: sel.name,
+          color: sel.color,
+          labelTextColor: sel.labelTextColor,
+        });
+      }
+    }
 
     return {
       objects: renderObjects,
@@ -1459,8 +1567,45 @@ export class BoardController {
       marqueeRect: this.marqueeRect,
       draft: this.draft,
       ...(remoteLiveStrokes !== undefined ? { remoteLiveStrokes } : {}),
+      ...(presenceSnapshot.cursors.length > 0 ? { remoteCursors: presenceSnapshot.cursors } : {}),
+      ...(remoteSelections.length > 0 ? { remoteSelections } : {}),
+      keepAnimating: presenceSnapshot.needsMoreFrames,
       showGrid: state.showGrid,
     };
+  }
+
+  private recordLocalPointerScreen(screen: Point): void {
+    this.lastPointerScreen = screen;
+    const state = useEditorStore.getState();
+    const worldPt = screenToWorld(state.camera, screen.x, screen.y);
+    this.lastCursorWorld = worldPt;
+    if (this.localPresenceEmitter !== null) {
+      this.localPresenceEmitter({
+        x: worldPt.x,
+        y: worldPt.y,
+        tool: toolToWireCode(state.tool),
+        selectionHash: hashSelectionIds(state.selectedIds),
+      });
+    }
+  }
+
+  private schedulePresenceFade(delayMs: number | null): void {
+    if (this.presenceFadeTimer !== null) {
+      clearTimeout(this.presenceFadeTimer);
+      this.presenceFadeTimer = null;
+    }
+    if (delayMs === null || this.disposed) {
+      return;
+    }
+    this.presenceFadeTimer = setTimeout(
+      () => {
+        this.presenceFadeTimer = null;
+        if (!this.disposed) {
+          this.renderer.markDirty();
+        }
+      },
+      Math.max(16, delayMs),
+    );
   }
 
   private getLocalScreenPoint(e: { clientX: number; clientY: number }): Point {

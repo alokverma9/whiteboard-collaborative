@@ -227,6 +227,7 @@ export const EDITOR_CONTENT = {
     offline: "Offline",
   },
   emptyHint: "Pick a tool and start drawing. Press ? for shortcuts.",
+  presenceSelfFallback: "You",
   textPlaceholder: "Type something",
   textInputLabel: "Edit canvas text",
   zoomIn: "Zoom in (+)",
@@ -271,6 +272,11 @@ export const EDITOR_CONTENT = {
     duplicatedObjects: (count: number) =>
       count === 1 ? "Duplicated 1 object." : `Duplicated ${String(count)} objects.`,
     zoomChanged: (pct: number) => `Zoom ${String(pct)}%.`,
+    userJoined: (name: string) => `${name} joined.`,
+    userLeft: (name: string) => `${name} left.`,
+    connectionStatusChanged: (label: string) => `Connection status: ${label}.`,
+    limitReached:
+      "This board has reached its object limit. Delete some objects or upgrade to keep drawing.",
   },
   shortcutsDialog: {
     title: "Keyboard shortcuts",

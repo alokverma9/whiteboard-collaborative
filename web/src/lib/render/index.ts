@@ -5,7 +5,9 @@ export {
   MAX_DRAWN_OBJECTS_PER_FRAME,
   MAX_REMOTE_LIVE_STROKES_PER_FRAME,
   type EphemeralDraft,
+  type RemoteCursorOverlay,
   type RemoteLiveStrokeDraft,
+  type RemoteSelectionOverlay,
   type RenderSceneState,
 } from "./canvas-renderer";
 export {

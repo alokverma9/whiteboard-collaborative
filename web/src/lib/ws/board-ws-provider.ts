@@ -7,12 +7,14 @@ import {
   FrameType,
   decodeFrame,
   encodeLiveStroke,
+  encodePresenceLocal,
   encodeSyncStep1,
   encodeSyncStep2,
   encodeUpdate,
   type ControlMessage,
   type LiveStrokeFrame,
   type PresenceBatch,
+  type PresenceLocal,
 } from "./protocol";
 
 export type ConnectionStatus =
@@ -250,6 +252,29 @@ export class BoardWsProvider {
     const encoded = encodeLiveStroke(frame, this.maxFrameBytes);
     if (encoded === null) {
       this.onFrameDropped?.("live_stroke_invalid_or_oversized");
+      return false;
+    }
+    try {
+      this.ws.send(encoded);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Send an ephemeral `PRESENCE_LOCAL` packet (allowed for both editors and viewers). */
+  sendPresenceLocal(msg: PresenceLocal): boolean {
+    if (
+      this.disposed ||
+      this.status !== "connected" ||
+      this.ws === null ||
+      this.ws.readyState !== WS_OPEN
+    ) {
+      return false;
+    }
+    const encoded = encodePresenceLocal(msg, this.maxFrameBytes);
+    if (encoded === null) {
+      this.onFrameDropped?.("presence_local_invalid_or_oversized");
       return false;
     }
     try {

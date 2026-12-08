@@ -52,6 +52,7 @@ export function AvatarStack({ users, maxVisible = 4 }: AvatarStackProps) {
 
   return (
     <div
+      role="group"
       className="flex items-center -space-x-1.5"
       aria-label={`${String(users.length)} collaborators`}
     >

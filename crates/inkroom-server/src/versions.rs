@@ -217,29 +217,27 @@ pub async fn restore_version(
         None => "Board restored to an earlier checkpoint.".to_owned(),
     };
 
-    let restore_res = match state
+    let restore_res = if let Some(res) = state
         .rooms()
         .restore_version(board_id, target_v2.clone(), detail)
         .await
     {
-        Some(res) => res.map_err(|err| AppError::Internal(err.into()))?,
-        None => {
-            let loaded = load_persisted_room_state(pool, blob_store, board_id).await?;
-            let (doc, _) =
-                build_doc_from_loaded(&loaded).map_err(|err| AppError::Internal(err.into()))?;
-            let res = apply_restore_forward_edit(&doc, &target_v2)
+        res.map_err(|err| AppError::Internal(err.into()))?
+    } else {
+        let loaded = load_persisted_room_state(pool, blob_store, board_id).await?;
+        let (doc, _) =
+            build_doc_from_loaded(&loaded).map_err(|err| AppError::Internal(err.into()))?;
+        let res = apply_restore_forward_edit(&doc, &target_v2)
+            .map_err(|err| AppError::Internal(err.into()))?;
+        if !res.forward_update_v1.is_empty() && res.forward_update_v1.as_ref() != [0, 0] {
+            let merged_v2 = merge_v1_updates_to_v2(std::slice::from_ref(&res.forward_update_v1))
                 .map_err(|err| AppError::Internal(err.into()))?;
-            if !res.forward_update_v1.is_empty() && res.forward_update_v1.as_ref() != [0, 0] {
-                let merged_v2 =
-                    merge_v1_updates_to_v2(std::slice::from_ref(&res.forward_update_v1))
-                        .map_err(|err| AppError::Internal(err.into()))?;
-                let obj_count = i32::try_from(res.new_object_count).unwrap_or(i32::MAX);
-                BoardUpdatesRepo::append_update(pool, board_id, &merged_v2, obj_count)
-                    .await
-                    .map_err(map_store_error)?;
-            }
-            res
+            let obj_count = i32::try_from(res.new_object_count).unwrap_or(i32::MAX);
+            BoardUpdatesRepo::append_update(pool, board_id, &merged_v2, obj_count)
+                .await
+                .map_err(map_store_error)?;
         }
+        res
     };
 
     let pre_object_count = i32::try_from(restore_res.pre_object_count).unwrap_or(i32::MAX);

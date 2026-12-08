@@ -775,7 +775,7 @@ async fn board_versions_repo_inserts_lists_finds_and_expires(pool: PgPool) {
             kind: VersionKind::Manual,
             label: Some("Initial milestone".to_owned()),
             blob_key: v1_key.clone(),
-            size_bytes: v1_bytes.len() as i64,
+            size_bytes: i64::try_from(v1_bytes.len()).unwrap(),
             object_count: 12,
             created_by: Some(alice.id),
         },
@@ -800,7 +800,7 @@ async fn board_versions_repo_inserts_lists_finds_and_expires(pool: PgPool) {
             kind: VersionKind::Auto,
             label: None,
             blob_key: v2_key,
-            size_bytes: v2_bytes.len() as i64,
+            size_bytes: i64::try_from(v2_bytes.len()).unwrap(),
             object_count: 15,
             created_by: None,
         },
@@ -820,7 +820,10 @@ async fn board_versions_repo_inserts_lists_finds_and_expires(pool: PgPool) {
         .unwrap()
         .unwrap();
     assert_eq!(fetched.blob_key, v1_key);
-    assert_eq!(blob_store.get_snapshot(&fetched.blob_key).await.unwrap(), v1_bytes);
+    assert_eq!(
+        blob_store.get_snapshot(&fetched.blob_key).await.unwrap(),
+        v1_bytes
+    );
 
     // Backdate v1 beyond 30 days and verify expiration + deletion.
     let old_ts = OffsetDateTime::now_utc() - TimeDuration::days(31);

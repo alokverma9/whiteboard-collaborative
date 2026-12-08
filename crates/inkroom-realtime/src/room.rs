@@ -482,7 +482,10 @@ impl RoomRegistry {
         };
         let handle = handle?;
         let (tx, rx) = oneshot::channel();
-        handle.send(RoomCommand::CaptureSnapshot { reply: tx }).await.ok()?;
+        handle
+            .send(RoomCommand::CaptureSnapshot { reply: tx })
+            .await
+            .ok()?;
         rx.await.ok()
     }
 

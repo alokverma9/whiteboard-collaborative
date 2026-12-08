@@ -23,10 +23,18 @@ use yrs::{
     WriteTxn, updates::decoder::Decode,
 };
 
+#[derive(Debug)]
+struct CheckpointRecord {
+    _kind: VersionKind,
+    _label: Option<String>,
+    _object_count: i32,
+    _snapshot_v2: Bytes,
+}
+
 #[derive(Debug, Default)]
 struct RecordingPersistence {
     plan: Mutex<Option<PlanLimits>>,
-    checkpoints: Mutex<Vec<(VersionKind, Option<String>, i32, Bytes)>>,
+    checkpoints: Mutex<Vec<CheckpointRecord>>,
 }
 
 impl RecordingPersistence {
@@ -89,10 +97,12 @@ impl RoomPersistence for RecordingPersistence {
         snapshot_v2: Bytes,
         object_count: i32,
     ) -> PersistFuture<'_, VersionId> {
-        self.checkpoints
-            .lock()
-            .unwrap()
-            .push((kind, label, object_count, snapshot_v2));
+        self.checkpoints.lock().unwrap().push(CheckpointRecord {
+            _kind: kind,
+            _label: label,
+            _object_count: object_count,
+            _snapshot_v2: snapshot_v2,
+        });
         Box::pin(async { Ok(VersionId::new_v7()) })
     }
 }
@@ -198,6 +208,27 @@ fn restore_equals_checkpoint_and_converges_with_concurrent_edit() {
     );
 }
 
+async fn send_rect_update(
+    peer: &inkroom_realtime::room::PeerSubscription,
+    doc: &Doc,
+    id: &str,
+    x: f64,
+    fill: &str,
+) {
+    let sv_before = doc.transact().state_vector();
+    insert_rect(doc, id, x, fill);
+    let v1 = Bytes::from(doc.transact().encode_state_as_update_v1(&sv_before));
+    let frame = encode_raw_yjs_frame(FrameType::Update, &v1);
+    peer.room
+        .send(RoomCommand::InboundFrame {
+            conn_id: peer.conn_id,
+            frame: Frame::Update(v1),
+            raw: frame,
+        })
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn room_actor_auto_checkpoints_are_plan_gated_and_restore_broadcasts() {
     let team_persistence = Arc::new(RecordingPersistence::with_plan(PlanTier::Team));
@@ -225,21 +256,7 @@ async fn room_actor_auto_checkpoints_are_plan_gated_and_restore_broadcasts() {
 
     // Send a mutation and wait past checkpoint_interval -> auto checkpoint fires.
     let client_doc = Doc::with_client_id(10);
-    insert_rect(&client_doc, "obj-a", 5.0, "#abcdef");
-    let v1 = Bytes::from(
-        client_doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default()),
-    );
-    let frame = encode_raw_yjs_frame(FrameType::Update, &v1);
-    peer.room
-        .send(RoomCommand::InboundFrame {
-            conn_id: peer.conn_id,
-            frame: Frame::Update(v1),
-            raw: frame,
-        })
-        .await
-        .unwrap();
+    send_rect_update(&peer, &client_doc, "obj-a", 5.0, "#abcdef").await;
 
     tokio::time::sleep(Duration::from_millis(90)).await;
     assert!(
@@ -251,18 +268,7 @@ async fn room_actor_auto_checkpoints_are_plan_gated_and_restore_broadcasts() {
     let (cp_v2, cp_count) = registry.capture_snapshot(board_id).await.unwrap();
     assert_eq!(cp_count, 1);
 
-    let sv_before = client_doc.transact().state_vector();
-    insert_rect(&client_doc, "obj-b", 15.0, "#123456");
-    let v1_b = Bytes::from(client_doc.transact().encode_state_as_update_v1(&sv_before));
-    let frame_b = encode_raw_yjs_frame(FrameType::Update, &v1_b);
-    peer.room
-        .send(RoomCommand::InboundFrame {
-            conn_id: peer.conn_id,
-            frame: Frame::Update(v1_b),
-            raw: frame_b,
-        })
-        .await
-        .unwrap();
+    send_rect_update(&peer, &client_doc, "obj-b", 15.0, "#123456").await;
 
     // Drain initial frames before restore.
     while peer.reliable_rx.try_recv().is_ok() {}
@@ -299,18 +305,7 @@ async fn room_actor_auto_checkpoints_are_plan_gated_and_restore_broadcasts() {
 
     // Make one more edit and disconnect last peer -> auto checkpoint on last disconnect.
     let before_leave = team_persistence.checkpoints_len();
-    let sv_c = client_doc.transact().state_vector();
-    insert_rect(&client_doc, "obj-c", 25.0, "#654321");
-    let v1_c = Bytes::from(client_doc.transact().encode_state_as_update_v1(&sv_c));
-    let frame_c = encode_raw_yjs_frame(FrameType::Update, &v1_c);
-    peer.room
-        .send(RoomCommand::InboundFrame {
-            conn_id: peer.conn_id,
-            frame: Frame::Update(v1_c),
-            raw: frame_c,
-        })
-        .await
-        .unwrap();
+    send_rect_update(&peer, &client_doc, "obj-c", 25.0, "#654321").await;
     peer.room
         .send(RoomCommand::Leave {
             conn_id: peer.conn_id,
@@ -322,8 +317,11 @@ async fn room_actor_auto_checkpoints_are_plan_gated_and_restore_broadcasts() {
         team_persistence.checkpoints_len() > before_leave,
         "expected auto checkpoint on last disconnect"
     );
+}
 
-    // Free plan should never record auto checkpoints.
+#[tokio::test]
+async fn room_actor_skips_auto_checkpoints_on_free_plan() {
+    let user_id = UserId::new_v7();
     let free_persistence = Arc::new(RecordingPersistence::with_plan(PlanTier::Free));
     let free_registry = RoomRegistry::with_persistence(
         RoomConfig {

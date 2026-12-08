@@ -65,7 +65,7 @@ Frame = `[type: u8][payload…]`. Max frame 1 MiB. Fixed-width numbers and `f32`
 | `0x10` | PRESENCE_LOCAL | c→s | `varuint clientSeq, f32 x, f32 y, u8 tool, u32 selectionHash` (≤ 30 Hz, server clamps to 20 Hz; finite floats) |
 | `0x11` | PRESENCE_BATCH | s→c | `varuint cursorCount, cursors × (u32 connId, f32 x, f32 y, u8 tool, u32 selectionHash), varuint joinCount, joins × (u32 connId, [u8;16] userId, varstr name, varstr color), varuint leaveCount, leaves × u32 connId` |
 | `0x12` | LIVE_STROKE | both | `u32 strokeId, u8 flags(0x01 start / 0x02 end), varuint pointCount, points × (i16 dx, i16 dy), u8 hasStyle (0\|1)` + optional `(f32 originX, f32 originY, f32 width, varstr color)`; lossy |
-| `0x20` | CONTROL | s→c | small JSON: `{ "code": "read_only"\|"limit_reached"\|"role_changed"\|"server_restarting", "detail": "..." }` |
+| `0x20` | CONTROL | s→c | small JSON: `{ "code": "read_only"\|"limit_reached"\|"role_changed"\|"version_restored"\|"server_restarting", "detail": "..." }` |
 | `0x21` | CONTROL_ACK | c→s | reserved (≤ 256 bytes) |
 
 Close codes: `1000` normal · `1001` going away · `1012` service restart · `1013` try again (backpressure) ·

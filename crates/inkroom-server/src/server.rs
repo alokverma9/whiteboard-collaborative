@@ -21,6 +21,7 @@ use crate::{
     config::Config,
     http::{AppState, build_router, build_router_with_state},
     telemetry::metrics_router,
+    versions::{DEFAULT_RETENTION_DAYS, sweep_expired_versions},
 };
 
 /// Async shutdown hook invoked before exiting (used in P09 to flush active rooms).
@@ -68,6 +69,28 @@ pub async fn serve_with_pool_and_listeners(
         ws_shutdown_token.cancelled().await;
         rooms.shutdown_all().await;
     });
+
+    if let (Some(pool), Some(blob_store)) = (state.db_pool().cloned(), state.blob_store().cloned())
+    {
+        let sweeper_shutdown = shutdown_token.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = sweeper_shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        match sweep_expired_versions(&pool, &blob_store, DEFAULT_RETENTION_DAYS).await {
+                            Ok(0) => {}
+                            Ok(deleted) => tracing::info!(deleted, "swept expired board versions"),
+                            Err(err) => tracing::warn!(error = %err, "version retention sweep failed"),
+                        }
+                    }
+                }
+            }
+        });
+    }
 
     let app = build_router_with_state(config, state);
     let metrics_app = metrics_router(metrics_handle);

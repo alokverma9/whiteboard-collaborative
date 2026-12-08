@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use inkroom_core::{
-    board::{Action, Role, can},
+    board::{Action, Role, VersionKind, can},
     ids::{BoardId, UserId},
+    plans::PlanLimits,
 };
 use thiserror::Error;
 use tokio::sync::{Notify, Semaphore, mpsc, oneshot};
@@ -23,8 +24,9 @@ use yrs::{Doc, Options, ReadTxn, Transact, updates::encoder::Encode};
 use crate::{
     metrics,
     persistence::{
-        LoadedRoomState, PersistenceError, RoomPersistence, build_doc_from_loaded,
-        count_doc_objects, encode_doc_v2, merge_v1_updates_to_v2,
+        LoadedRoomState, PersistenceError, RestoreEditResult, RoomPersistence,
+        apply_restore_forward_edit, build_doc_from_loaded, count_doc_objects, encode_doc_v2,
+        merge_v1_updates_to_v2,
     },
     presence::RoomPresence,
     protocol::{
@@ -79,6 +81,8 @@ pub struct RoomConfig {
     pub compaction_tail_bytes: usize,
     /// Maximum time allowed for flushing all active rooms during shutdown (default 15 s).
     pub shutdown_flush_timeout: Duration,
+    /// Interval of active editing before taking an automatic version checkpoint (default 10 min).
+    pub checkpoint_interval: Duration,
     /// Optional fallback plan limits when running without a persistence backend (for tests).
     pub default_plan_limits: Option<inkroom_core::plans::PlanLimits>,
 }
@@ -107,6 +111,7 @@ impl Default for RoomConfig {
             compaction_tail_rows: 500,
             compaction_tail_bytes: 2 * 1024 * 1024,
             shutdown_flush_timeout: Duration::from_secs(15),
+            checkpoint_interval: Duration::from_secs(600),
             default_plan_limits: None,
         }
     }
@@ -233,6 +238,21 @@ pub enum RoomCommand {
     CloseRoom {
         /// WebSocket close reason.
         reason: CloseReason,
+    },
+    /// Capture the current live document state as `(v2_bytes, object_count)` for a manual version.
+    CaptureSnapshot {
+        /// Reply channel returning the V2 snapshot and current object count.
+        reply: oneshot::Sender<(Bytes, i32)>,
+    },
+    /// Apply a version restore as a single forward edit transaction (`D-017`) and broadcast
+    /// `UPDATE` + `CONTROL version_restored` to all connected peers.
+    RestoreVersion {
+        /// Target checkpoint V2 bytes.
+        target_v2: Bytes,
+        /// Human-readable detail for the `CONTROL version_restored` broadcast.
+        detail: String,
+        /// Reply channel returning the `pre_restore` snapshot and forward update.
+        reply: oneshot::Sender<Result<RestoreEditResult, PersistenceError>>,
     },
     /// Graceful server shutdown (`CONTROL server_restarting` + `1012`).
     Shutdown,
@@ -451,6 +471,48 @@ impl RoomRegistry {
         }
     }
 
+    /// Capture a live V2 snapshot from an active room, returning `None` if no room is loaded.
+    pub async fn capture_snapshot(&self, board_id: BoardId) -> Option<(Bytes, i32)> {
+        let handle = {
+            let guard = self
+                .rooms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&board_id).map(|entry| entry.handle.clone())
+        };
+        let handle = handle?;
+        let (tx, rx) = oneshot::channel();
+        handle.send(RoomCommand::CaptureSnapshot { reply: tx }).await.ok()?;
+        rx.await.ok()
+    }
+
+    /// Apply a version restore forward edit on an active room, returning `None` if no room is loaded.
+    pub async fn restore_version(
+        &self,
+        board_id: BoardId,
+        target_v2: Bytes,
+        detail: String,
+    ) -> Option<Result<RestoreEditResult, PersistenceError>> {
+        let handle = {
+            let guard = self
+                .rooms
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&board_id).map(|entry| entry.handle.clone())
+        };
+        let handle = handle?;
+        let (tx, rx) = oneshot::channel();
+        handle
+            .send(RoomCommand::RestoreVersion {
+                target_v2,
+                detail,
+                reply: tx,
+            })
+            .await
+            .ok()?;
+        rx.await.ok()
+    }
+
     /// Gracefully shut down all active rooms (`CONTROL server_restarting` + `1012`)
     /// and wait for room persistence flushes up to `config.shutdown_flush_timeout`.
     pub async fn shutdown_all(&self) {
@@ -585,6 +647,9 @@ struct RoomActor {
     lifecycle: RoomLifecycle,
     doc_limit_read_only: bool,
     in_flight_persist: Option<tokio::task::JoinHandle<PersistJobOutcome>>,
+    dirty_since_checkpoint: bool,
+    checkpoint_deadline: Option<tokio::time::Instant>,
+    in_flight_checkpoint: Option<tokio::task::JoinHandle<()>>,
     created_at: Instant,
     first_join_recorded: bool,
     connections: HashMap<u32, PeerEntry>,
@@ -637,6 +702,9 @@ impl RoomActor {
             lifecycle: RoomLifecycle::Active,
             doc_limit_read_only: false,
             in_flight_persist: None,
+            dirty_since_checkpoint: false,
+            checkpoint_deadline: None,
+            in_flight_checkpoint: None,
             created_at: Instant::now(),
             first_join_recorded: false,
             connections: HashMap::new(),
@@ -743,6 +811,17 @@ impl RoomActor {
                     self.start_flush();
                 }
 
+                () = sleep_until_opt(self.checkpoint_deadline), if self.checkpoint_deadline.is_some() => {
+                    self.checkpoint_deadline = None;
+                    if self.dirty_since_checkpoint && self.version_history_enabled() {
+                        self.start_auto_checkpoint();
+                    }
+                }
+
+                _ = join_handle_opt(&mut self.in_flight_checkpoint), if self.in_flight_checkpoint.is_some() => {
+                    self.in_flight_checkpoint = None;
+                }
+
                 _ = presence_interval.tick(), if has_presence_work => {
                     self.flush_presence_batch();
                 }
@@ -806,6 +885,21 @@ impl RoomActor {
                     self.remove_peer(conn_id, Some(reason));
                 }
                 true
+            }
+            RoomCommand::CaptureSnapshot { reply } => {
+                let snapshot_v2 = encode_doc_v2(&self.doc);
+                let object_count = i32::try_from(self.object_count).unwrap_or(i32::MAX);
+                let _ = reply.send((snapshot_v2, object_count));
+                false
+            }
+            RoomCommand::RestoreVersion {
+                target_v2,
+                detail,
+                reply,
+            } => {
+                let res = self.handle_restore_version(&target_v2, &detail);
+                let _ = reply.send(res);
+                false
             }
             RoomCommand::Shutdown => {
                 self.lifecycle = RoomLifecycle::ShuttingDown;
@@ -962,6 +1056,9 @@ impl RoomActor {
             self.presence.on_leave(conn_id);
             if self.connections.is_empty() {
                 self.idle_since = Some(tokio::time::Instant::now());
+                if self.dirty_since_checkpoint && self.version_history_enabled() {
+                    self.start_auto_checkpoint();
+                }
             }
         }
     }
@@ -1168,7 +1265,87 @@ impl RoomActor {
             return false;
         }
         self.object_count = count_doc_objects(&self.doc);
+        self.dirty_since_checkpoint = true;
+        if self.checkpoint_deadline.is_none() && self.version_history_enabled() {
+            self.checkpoint_deadline =
+                Some(tokio::time::Instant::now() + self.config.checkpoint_interval);
+        }
         true
+    }
+
+    fn version_history_enabled(&self) -> bool {
+        self.persistence.is_some()
+            && self
+                .plan_limits
+                .as_ref()
+                .is_some_and(PlanLimits::has_version_history)
+    }
+
+    fn start_auto_checkpoint(&mut self) {
+        let Some(persistence) = self.persistence.clone() else {
+            return;
+        };
+        if self.in_flight_checkpoint.is_some() {
+            return;
+        }
+        self.dirty_since_checkpoint = false;
+        self.checkpoint_deadline = None;
+
+        let board_id = self.board_id;
+        let snapshot_v2 = encode_doc_v2(&self.doc);
+        let object_count = i32::try_from(self.object_count).unwrap_or(i32::MAX);
+
+        self.in_flight_checkpoint = Some(tokio::spawn(async move {
+            if let Err(err) = persistence
+                .save_version_checkpoint(
+                    board_id,
+                    VersionKind::Auto,
+                    None,
+                    None,
+                    snapshot_v2,
+                    object_count,
+                )
+                .await
+            {
+                tracing::warn!(board_id = %board_id, error = %err, "auto version checkpoint failed");
+            }
+        }));
+    }
+
+    fn handle_restore_version(
+        &mut self,
+        target_v2: &[u8],
+        detail: &str,
+    ) -> Result<RestoreEditResult, PersistenceError> {
+        let res = apply_restore_forward_edit(&self.doc, target_v2)?;
+        self.object_count = res.new_object_count;
+        self.estimated_doc_bytes = res.new_doc_bytes;
+        self.doc_limit_read_only = self.exceeds_object_cap();
+        self.dirty_since_checkpoint = false;
+        self.checkpoint_deadline = None;
+
+        if !res.forward_update_v1.is_empty() && res.forward_update_v1.as_ref() != [0, 0] {
+            self.enqueue_persist_update(res.forward_update_v1.clone());
+            self.start_flush();
+            let update_frame = encode_raw_yjs_frame(FrameType::Update, &res.forward_update_v1);
+            let peer_ids: Vec<u32> = self.connections.keys().copied().collect();
+            for peer_id in peer_ids {
+                self.send_reliable_to_peer(peer_id, update_frame.clone(), FrameType::Update);
+            }
+        }
+
+        let control_frame = Frame::Control(ControlMessage {
+            code: ControlCode::VersionRestored,
+            detail: detail.to_owned(),
+        });
+        if let Ok(encoded) = control_frame.encode(self.config.max_frame_bytes) {
+            let peer_ids: Vec<u32> = self.connections.keys().copied().collect();
+            for peer_id in peer_ids {
+                self.send_reliable_to_peer(peer_id, encoded.clone(), FrameType::Control);
+            }
+        }
+
+        Ok(res)
     }
 
     fn is_persistence_buffer_full(&self) -> bool {
@@ -1341,10 +1518,31 @@ impl RoomActor {
             let join_res = in_flight.await;
             let _ = self.handle_persist_outcome(join_res);
         }
+        if let Some(in_flight_cp) = self.in_flight_checkpoint.take() {
+            let _ = in_flight_cp.await;
+        }
 
         let Some(persistence) = self.persistence.clone() else {
             return;
         };
+        if self.dirty_since_checkpoint && self.version_history_enabled() {
+            self.dirty_since_checkpoint = false;
+            let snapshot_v2 = encode_doc_v2(&self.doc);
+            let object_count = i32::try_from(self.object_count).unwrap_or(i32::MAX);
+            if let Err(err) = persistence
+                .save_version_checkpoint(
+                    self.board_id,
+                    VersionKind::Auto,
+                    None,
+                    None,
+                    snapshot_v2,
+                    object_count,
+                )
+                .await
+            {
+                tracing::warn!(board_id = %self.board_id, error = %err, "shutdown auto version checkpoint failed");
+            }
+        }
         if !self.needs_final_persist() {
             return;
         }

@@ -47,6 +47,7 @@ use crate::{
         redeem_share_link, revoke_share_link,
     },
     telemetry::{SafeMakeRequestId, X_REQUEST_ID, redact_uri, sensitive_header_list},
+    versions::{create_version, get_version_snapshot, list_versions, restore_version},
     ws_gateway::{IpConnectionTracker, ws_router},
     ws_tickets::{WsTicketService, issue_ws_ticket},
 };
@@ -400,6 +401,18 @@ fn build_api_router(state: AppState) -> Router {
         )
         .route("/api/v1/share-links/redeem", post(redeem_share_link))
         .route("/api/v1/boards/{id}/ws-ticket", post(issue_ws_ticket))
+        .route(
+            "/api/v1/boards/{id}/versions",
+            get(list_versions).post(create_version),
+        )
+        .route(
+            "/api/v1/boards/{id}/versions/{versionId}/snapshot",
+            get(get_version_snapshot),
+        )
+        .route(
+            "/api/v1/boards/{id}/versions/{versionId}/restore",
+            post(restore_version),
+        )
         .with_state(state)
 }
 

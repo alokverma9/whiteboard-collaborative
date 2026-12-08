@@ -3,11 +3,16 @@
 use std::sync::Mutex;
 
 use bytes::Bytes;
-use inkroom_core::ids::BoardId;
+use inkroom_core::{
+    board::VersionKind,
+    ids::{BoardId, UserId, VersionId},
+};
 use inkroom_realtime::persistence::{
     LoadedRoomState, PersistFuture, PersistedUpdate, PersistenceError, RoomPersistence,
 };
-use inkroom_store::{BlobStore, BoardUpdatesRepo, PgPool, StoreError};
+use inkroom_store::{
+    BlobStore, BoardUpdatesRepo, BoardVersionRepo, CreateBoardVersion, PgPool, StoreError,
+};
 use time::OffsetDateTime;
 
 /// Persistence adapter connecting [`inkroom_realtime`] room actors to `inkroom-store`.
@@ -125,6 +130,47 @@ impl RoomPersistence for ServerRoomPersistence {
                 StoreError::NotFound => PersistenceError::BoardNotFound,
                 other => PersistenceError::Backend(other.to_string()),
             })
+        })
+    }
+
+    fn save_version_checkpoint(
+        &self,
+        board_id: BoardId,
+        kind: VersionKind,
+        label: Option<String>,
+        created_by: Option<UserId>,
+        snapshot_v2: Bytes,
+        object_count: i32,
+    ) -> PersistFuture<'_, VersionId> {
+        Box::pin(async move {
+            let version_id = VersionId::new_v7();
+            let size_bytes = i64::try_from(snapshot_v2.len()).unwrap_or(i64::MAX);
+            let blob_key = self
+                .blob_store
+                .put_version(board_id, version_id, snapshot_v2)
+                .await
+                .map_err(|err| PersistenceError::Backend(err.to_string()))?;
+
+            BoardVersionRepo::insert(
+                &self.pool,
+                &CreateBoardVersion {
+                    id: version_id,
+                    board_id,
+                    kind,
+                    label,
+                    blob_key,
+                    size_bytes,
+                    object_count,
+                    created_by,
+                },
+            )
+            .await
+            .map_err(|err| match err {
+                StoreError::NotFound => PersistenceError::BoardNotFound,
+                other => PersistenceError::Backend(other.to_string()),
+            })?;
+
+            Ok(version_id)
         })
     }
 }

@@ -295,6 +295,8 @@ pub enum ControlCode {
     LimitReached,
     /// Participant's board role changed while connected.
     RoleChanged,
+    /// Board was restored to a previous version (`P14-04`).
+    VersionRestored,
     /// Server is shutting down gracefully (`1012`).
     ServerRestarting,
 }
@@ -1134,6 +1136,7 @@ mod tests {
                 Just(ControlCode::ReadOnly),
                 Just(ControlCode::LimitReached),
                 Just(ControlCode::RoleChanged),
+                Just(ControlCode::VersionRestored),
                 Just(ControlCode::ServerRestarting),
             ],
             "[a-zA-Z0-9 ._-]{0,64}",

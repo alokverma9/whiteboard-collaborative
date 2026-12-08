@@ -41,6 +41,24 @@
   /* Board canvas (independent of UI chrome) */
   --board-canvas: #121316;
   --board-dot: rgb(247 248 248 / 0.08);
+  --board-ink-on-dark: #f7f8f8;
+  --board-handle-fill: #ffffff;
+
+  /* Object & sticky palettes (docs/DESIGN_SYSTEM.md) */
+  --palette-ink: #1b1c1f;
+  --palette-red: #e5484d;
+  --palette-orange: #f76b15;
+  --palette-yellow: #f5d90a;
+  --palette-green: #30a46c;
+  --palette-blue: #3e63dd;
+  --palette-purple: #8e4ec6;
+  --palette-gray: #8b8d98;
+
+  --sticky-yellow: #fff3b0;
+  --sticky-pink: #ffd6d6;
+  --sticky-green: #d6f5e3;
+  --sticky-blue: #d6e6ff;
+  --sticky-purple: #e8dcff;
 
   /* Typography */
   --font-sans:

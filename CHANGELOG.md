@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-08
+
 ### Added
 
 - `BlobStore` wrapper over `object_store` (`LocalFileSystem` and `InMemory`) in `inkroom-store` with `boards/{id}/snapshots/{ts}.bin` key layout, `/readyz` blob store health probe, and `BoardUpdatesRepo` for loading, appending, and compacting `board_updates` (`P09-01`).

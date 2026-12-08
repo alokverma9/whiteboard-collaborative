@@ -889,7 +889,7 @@ export function BoardEditorPage({
         connectionStatus === "offline" ||
         docCapExceeded ||
         previewVersion !== null) && (
-        <div className="pointer-events-none absolute top-3 left-1/2 z-10 flex w-full max-w-xl -translate-x-1/2 flex-col items-center gap-2 px-4">
+        <div className="pointer-events-none absolute top-14 left-1/2 z-10 flex w-full max-w-xl -translate-x-1/2 flex-col items-center gap-2 px-4">
           {previewVersion !== null && (
             <div
               role="status"

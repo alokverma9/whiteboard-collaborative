@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -266,6 +266,20 @@ export async function startRealtimeTestHarness({
     return await res.text();
   }
 
+  function setUserPlan(userId, plan) {
+    if (!/^[0-9a-f-]{36}$/i.test(userId)) {
+      throw new Error(`Invalid userId: ${userId}`);
+    }
+    if (!["free", "pro", "team", "enterprise"].includes(plan)) {
+      throw new Error(`Invalid plan: ${plan}`);
+    }
+    execFileSync(
+      "psql",
+      [databaseUrl, "-v", "ON_ERROR_STOP=1", "-c", `UPDATE users SET plan = '${plan}' WHERE id = '${userId}';`],
+      { stdio: "pipe" },
+    );
+  }
+
   await startServer();
 
   return {
@@ -279,6 +293,7 @@ export async function startRealtimeTestHarness({
     createShareLink,
     createWsTicket,
     getMetricsText,
+    setUserPlan,
     killServer,
     restartServer: startServer,
     async stop() {

@@ -1084,4 +1084,115 @@ test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
       await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
     }
   });
+
+  test("Scenario 7: Restore version -> all clients converge, pre-restore checkpoint exists", async ({
+    browser,
+  }) => {
+    harness.setUserPlan(userAId, "team");
+    const boardId = await createSharedBoard("E2E Version Restore");
+    const peerA = await openUserContext(browser, harness, {
+      id: userAId,
+      name: "Alice",
+      jwt: jwtA,
+    });
+    const peerB = await openUserContext(browser, harness, { id: userBId, name: "Bob", jwt: jwtB });
+
+    try {
+      await Promise.all([peerA.page.goto(`/b/${boardId}`), peerB.page.goto(`/b/${boardId}`)]);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+      await expect(peerB.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+
+      const canvasA = peerA.page.getByLabel("Interactive whiteboard canvas");
+      const box = await canvasA.boundingBox();
+      expect(box).not.toBeNull();
+      if (box === null) return;
+      const cx = box.x + box.width / 2;
+      const cy = box.y + box.height / 2;
+
+      // Alice draws Rect 1 on the left
+      await peerA.page.keyboard.press("r");
+      await peerA.page.mouse.move(cx - 180, cy - 50);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx - 80, cy + 50, { steps: 4 });
+      await peerA.page.mouse.up();
+
+      // Wait for Bob to see Rect 1
+      await expect(async () => {
+        await peerB.page.keyboard.press("v");
+        await peerB.page.mouse.click(cx - 130, cy - 50);
+        await expect(peerB.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible({
+          timeout: 300,
+        });
+      }).toPass({ timeout: 4000 });
+      await peerB.page.keyboard.press("Escape");
+
+      // Alice opens Version history and saves "Milestone 1"
+      await peerA.page.getByTestId("version-history-button").click();
+      await expect(peerA.page.getByTestId("version-history-panel")).toBeVisible();
+      await peerA.page.getByTestId("version-name-input").fill("Milestone 1");
+      await peerA.page.getByTestId("save-version-button").click();
+
+      const versionList = peerA.page.getByTestId("version-list");
+      await expect(versionList.getByText(/Milestone 1 · .* · 1 objects/)).toBeVisible();
+
+      // Alice draws Rect 2 on the right after saving Milestone 1
+      await peerA.page.keyboard.press("r");
+      await peerA.page.mouse.move(cx + 80, cy - 50);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx + 180, cy + 50, { steps: 4 });
+      await peerA.page.mouse.up();
+
+      // Wait for Bob to see Rect 2
+      await expect(async () => {
+        await peerB.page.keyboard.press("v");
+        await peerB.page.mouse.click(cx + 130, cy - 50);
+        await expect(peerB.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible({
+          timeout: 300,
+        });
+      }).toPass({ timeout: 4000 });
+      await peerB.page.keyboard.press("Escape");
+
+      // Alice previews Milestone 1 (read-only) then exits preview
+      const milestoneRow = versionList.locator("li", { hasText: "Milestone 1" });
+      await milestoneRow.getByRole("button", { name: "Preview" }).click();
+      await expect(peerA.page.getByTestId("version-preview-banner")).toBeVisible();
+      await peerA.page.getByTestId("exit-version-preview-button").click();
+      await expect(peerA.page.getByTestId("version-preview-banner")).toBeHidden();
+
+      // Alice restores Milestone 1
+      await milestoneRow.getByRole("button", { name: "Restore" }).click();
+      await peerA.page.getByTestId("restore-confirm-button").click();
+
+      // Pre-restore checkpoint ("Before restore · ... · 2 objects") appears in the list
+      await expect(versionList.getByText(/Before restore · .* · 2 objects/)).toBeVisible({
+        timeout: 5000,
+      });
+
+      // Rect 2 is gone on both Alice and Bob, Rect 1 remains, and both canvases converge
+      await expect(async () => {
+        await peerB.page.keyboard.press("v");
+        await peerB.page.mouse.click(cx + 130, cy - 50);
+        await expect(peerB.page.getByRole("button", { name: "Delete (Del)" })).toBeHidden({
+          timeout: 300,
+        });
+        await peerB.page.mouse.click(cx - 130, cy - 50);
+        await expect(peerB.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible({
+          timeout: 300,
+        });
+      }).toPass({ timeout: 6000 });
+      await peerB.page.keyboard.press("Escape");
+
+      await expect(async () => {
+        const snapA = await getCanvasSnapshot(peerA.page);
+        const snapB = await getCanvasSnapshot(peerB.page);
+        expect(snapA.length).toBeGreaterThan(100);
+        expect(snapA).toBe(snapB);
+      }).toPass({ timeout: 8000 });
+    } finally {
+      harness.setUserPlan(userAId, "free");
+      await peerA.context.close();
+      await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
+    }
+  });
 });

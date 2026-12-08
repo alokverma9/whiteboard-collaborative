@@ -16,6 +16,7 @@ use inkroom_core::{
     ids::UserId,
     plans::{PlanLimits, PlanTier, all_plans},
 };
+use inkroom_realtime::room::{RoomConfig, RoomRegistry};
 use inkroom_store::{PgPool, UserRepo, check_health, connect_pool_lazy};
 use secrecy::ExposeSecret;
 use serde::Serialize;
@@ -45,6 +46,7 @@ use crate::{
         redeem_share_link, revoke_share_link,
     },
     telemetry::{SafeMakeRequestId, X_REQUEST_ID, redact_uri, sensitive_header_list},
+    ws_gateway::{IpConnectionTracker, ws_router},
     ws_tickets::{WsTicketService, issue_ws_ticket},
 };
 
@@ -60,6 +62,8 @@ pub struct AppState {
     allowed_origins: Arc<Vec<String>>,
     redeem_limiter: Arc<RedeemRateLimiter>,
     ws_tickets: Arc<WsTicketService>,
+    rooms: Arc<RoomRegistry>,
+    ip_tracker: Arc<IpConnectionTracker>,
 }
 
 impl AppState {
@@ -73,6 +77,8 @@ impl AppState {
             allowed_origins: Arc::new(vec![DEFAULT_PUBLIC_APP_ORIGIN.to_owned()]),
             redeem_limiter: default_redeem_limiter(),
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
+            rooms: RoomRegistry::new(RoomConfig::default()),
+            ip_tracker: IpConnectionTracker::new(20),
         }
     }
 
@@ -86,6 +92,8 @@ impl AppState {
             allowed_origins: Arc::new(extract_allowed_origins(config)),
             redeem_limiter: default_redeem_limiter(),
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
+            rooms: RoomRegistry::new(room_config_from_server_config(config)),
+            ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
         }
     }
 
@@ -117,6 +125,20 @@ impl AppState {
     #[must_use]
     pub fn with_allowed_origins(mut self, origins: Vec<String>) -> Self {
         self.allowed_origins = Arc::new(origins);
+        self
+    }
+
+    /// Override the realtime [`RoomRegistry`] (used in integration tests with custom limits).
+    #[must_use]
+    pub fn with_rooms(mut self, rooms: Arc<RoomRegistry>) -> Self {
+        self.rooms = rooms;
+        self
+    }
+
+    /// Override the per-IP WebSocket connection cap (used in integration tests).
+    #[must_use]
+    pub fn with_max_connections_per_ip(mut self, max_per_ip: usize) -> Self {
+        self.ip_tracker = IpConnectionTracker::new(max_per_ip);
         self
     }
 
@@ -156,6 +178,16 @@ impl AppState {
         &self.ws_tickets
     }
 
+    /// Return the active room registry.
+    pub fn rooms(&self) -> &Arc<RoomRegistry> {
+        &self.rooms
+    }
+
+    /// Return the per-IP WebSocket connection tracker.
+    pub fn ip_tracker(&self) -> &Arc<IpConnectionTracker> {
+        &self.ip_tracker
+    }
+
     fn from_config_lazy(config: &Config) -> Self {
         let db_pool = match connect_pool_lazy(config.database_url.expose_secret(), &config.db_pool)
         {
@@ -173,7 +205,18 @@ impl AppState {
             allowed_origins: Arc::new(extract_allowed_origins(config)),
             redeem_limiter: default_redeem_limiter(),
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
+            rooms: RoomRegistry::new(room_config_from_server_config(config)),
+            ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
         }
+    }
+}
+
+fn room_config_from_server_config(config: &Config) -> RoomConfig {
+    RoomConfig {
+        idle_timeout: Duration::from_secs(config.room_idle_secs),
+        max_connections_per_room: config.max_connections_per_room,
+        max_frame_bytes: config.ws_max_message_bytes,
+        ..RoomConfig::default()
     }
 }
 
@@ -314,20 +357,20 @@ fn build_router_with_pool_and_extra(
     extra_http: Option<Router>,
     extra_ws: Option<Router>,
 ) -> Router {
-    let mut http_routes = build_api_router(state);
+    let mut http_routes = build_api_router(state.clone());
 
     if let Some(extra_router) = extra_http {
         http_routes = http_routes.merge(extra_router);
     }
 
-    // Compression applies only to standard HTTP routes; WebSocket routes will be
+    // Compression applies only to standard HTTP routes; WebSocket routes are
     // merged outside this compressed router so compression is never enabled on WS.
     let compressed_http = http_routes.layer(CompressionLayer::new());
 
     let cors = build_cors_layer(config);
     let sensitive_headers = sensitive_header_list();
 
-    let mut router = Router::new().merge(compressed_http);
+    let mut router = Router::new().merge(compressed_http).merge(ws_router(state));
     if let Some(ws_router) = extra_ws {
         router = router.merge(ws_router);
     }

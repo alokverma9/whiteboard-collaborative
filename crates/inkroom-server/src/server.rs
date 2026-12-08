@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use axum::Router;
+use axum::{Router, extract::ConnectInfo};
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::{conn::auto::Builder as ServerBuilder, graceful::GracefulShutdown},
@@ -15,10 +15,11 @@ use metrics_exporter_prometheus::PrometheusHandle;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
 
 use crate::{
     config::Config,
-    http::{build_router, build_router_with_pool},
+    http::{AppState, build_router, build_router_with_state},
     telemetry::metrics_router,
 };
 
@@ -60,7 +61,15 @@ pub async fn serve_with_pool_and_listeners(
     shutdown_token: CancellationToken,
     on_shutdown: Option<ShutdownHook>,
 ) -> anyhow::Result<()> {
-    let app = build_router_with_pool(config, db_pool);
+    let state = AppState::with_pool_and_config(db_pool, config);
+    let rooms = Arc::clone(state.rooms());
+    let ws_shutdown_token = shutdown_token.clone();
+    tokio::spawn(async move {
+        ws_shutdown_token.cancelled().await;
+        rooms.shutdown_all().await;
+    });
+
+    let app = build_router_with_state(config, state);
     let metrics_app = metrics_router(metrics_handle);
     serve_routers_with_listeners(
         config,
@@ -140,10 +149,15 @@ async fn serve_listener(
             }
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((stream, _remote_addr)) => {
+                    Ok((stream, remote_addr)) => {
                         let io = TokioIo::new(stream);
-                        let svc = TowerToHyperService::new(router.clone());
-                        let conn = builder.serve_connection(io, svc);
+                        let svc = TowerToHyperService::new(router.clone().map_request(
+                            move |mut req: http::Request<hyper::body::Incoming>| {
+                                req.extensions_mut().insert(ConnectInfo(remote_addr));
+                                req
+                            },
+                        ));
+                        let conn = builder.serve_connection_with_upgrades(io, svc);
                         let fut = graceful.watch(conn.into_owned());
                         tokio::spawn(async move {
                             if let Err(err) = fut.await {

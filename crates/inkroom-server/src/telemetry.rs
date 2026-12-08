@@ -129,6 +129,7 @@ fn is_sensitive_key(key: &str) -> bool {
 /// Install the global Prometheus metrics recorder and return its render handle.
 pub fn init_prometheus() -> anyhow::Result<PrometheusHandle> {
     let handle = PrometheusBuilder::new().install_recorder()?;
+    inkroom_realtime::metrics::init_realtime_metrics();
     Ok(handle)
 }
 

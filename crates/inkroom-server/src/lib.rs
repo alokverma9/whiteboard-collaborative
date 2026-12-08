@@ -16,4 +16,5 @@ pub mod server;
 pub mod share_links;
 pub mod telemetry;
 pub mod validation;
+pub mod ws_gateway;
 pub mod ws_tickets;

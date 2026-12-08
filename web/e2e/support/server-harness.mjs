@@ -103,12 +103,14 @@ export async function startRealtimeTestHarness({
 
   let child = null;
   let logs = "";
+  let metricsBaseUrl = "";
 
   async function startServer() {
     if (child !== null) {
       return;
     }
     const metricsPort = await getFreePort();
+    metricsBaseUrl = `http://127.0.0.1:${String(metricsPort)}`;
     const spawned = spawn(binaryPath, [], {
       stdio: ["ignore", "pipe", "pipe"],
       env: {
@@ -227,6 +229,43 @@ export async function startRealtimeTestHarness({
     }
   }
 
+  async function createShareLink(ownerJwt, boardId, input) {
+    const res = await fetch(`${httpBaseUrl}/api/v1/boards/${boardId}/share-links`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ownerJwt}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(input),
+    });
+    if (!res.ok) {
+      throw new Error(`POST share-links failed (${String(res.status)}): ${await res.text()}`);
+    }
+    return await res.json();
+  }
+
+  async function createWsTicket(jwt, boardId) {
+    const res = await fetch(`${httpBaseUrl}/api/v1/boards/${boardId}/ws-ticket`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${jwt}`,
+        Origin: allowedOrigin,
+      },
+    });
+    if (!res.ok) {
+      throw new Error(`POST ws-ticket failed (${String(res.status)}): ${await res.text()}`);
+    }
+    return await res.json();
+  }
+
+  async function getMetricsText() {
+    const res = await fetch(`${metricsBaseUrl}/metrics`);
+    if (!res.ok) {
+      throw new Error(`GET /metrics failed (${String(res.status)})`);
+    }
+    return await res.text();
+  }
+
   await startServer();
 
   return {
@@ -237,6 +276,9 @@ export async function startRealtimeTestHarness({
     createBoard,
     deleteBoard,
     addBoardMember,
+    createShareLink,
+    createWsTicket,
+    getMetricsText,
     killServer,
     restartServer: startServer,
     async stop() {

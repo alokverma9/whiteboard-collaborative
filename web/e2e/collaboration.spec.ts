@@ -6,6 +6,7 @@ import {
   type Page,
   type Route,
 } from "@playwright/test";
+import * as Y from "yjs";
 import { startRealtimeTestHarness, type RealtimeTestHarness } from "./support/server-harness.mjs";
 
 function buildClerkScript(user: {
@@ -133,6 +134,14 @@ async function getCanvasSnapshot(page: Page): Promise<string> {
     const canvas = document.querySelector("canvas");
     return canvas instanceof HTMLCanvasElement ? canvas.toDataURL() : "";
   });
+}
+
+function parsePrometheusCounter(metricsText: string, metricName: string): number {
+  const escaped = metricName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = new RegExp(`^${escaped}(?:\\{[^}]*\\})?\\s+([0-9]+(?:\\.[0-9]+)?)$`, "m").exec(
+    metricsText,
+  );
+  return match?.[1] !== undefined ? Number(match[1]) : 0;
 }
 
 test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
@@ -495,6 +504,250 @@ test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
         expect(snapA.length).toBeGreaterThan(100);
         expect(snapA).toBe(snapB);
       }).toPass({ timeout: 5000 });
+    } finally {
+      await peerA.context.close();
+      await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
+    }
+  });
+
+  test("Scenario 5 & share links: viewer cannot modify, forged writes counted, expiry and max-uses honored", async ({
+    browser,
+  }) => {
+    const runId = `${String(Date.now())}_p11_s5`;
+    const jwtC = harness.mintToken(`e2e_carol_${runId}`, "Carol");
+    const userC = await harness.provisionUser(jwtC);
+
+    const board = await harness.createBoard(jwtA, "E2E Phase 11 Share & Viewer");
+    const boardId = board.id;
+    const peerA = await openUserContext(browser, harness, {
+      id: userAId,
+      name: "Alice",
+      jwt: jwtA,
+    });
+    const peerB = await openUserContext(browser, harness, { id: userBId, name: "Bob", jwt: jwtB });
+    const peerC = await openUserContext(browser, harness, {
+      id: userC.id,
+      name: "Carol",
+      jwt: jwtC,
+    });
+
+    try {
+      await peerA.page.goto(`/b/${boardId}`);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+
+      // 1. Alice opens Share dialog and creates a single-use viewer link
+      await peerA.page.getByRole("button", { name: "Share" }).click();
+      await expect(
+        peerA.page.getByRole("dialog", { name: 'Share "E2E Phase 11 Share & Viewer"' }),
+      ).toBeVisible();
+
+      await peerA.page.getByLabel("Link access").selectOption("viewer");
+      await peerA.page.getByLabel("Max uses").fill("1");
+      await peerA.page.getByRole("button", { name: "Create link" }).click();
+
+      await expect(peerA.page.getByText("This link is shown once. Copy it now.")).toBeVisible();
+      const shareUrl = await peerA.page.getByLabel("Share link URL").inputValue();
+      const sharePath = new URL(shareUrl).pathname;
+
+      // Token is shown only once: closing and reopening hides the raw token URL
+      await peerA.page.getByRole("button", { name: "Close dialog" }).click();
+      await peerA.page.getByRole("button", { name: "Share" }).click();
+      await expect(peerA.page.getByText("This link is shown once. Copy it now.")).toBeHidden();
+      await expect(peerA.page.getByText(/0 \/ 1 uses/)).toBeVisible();
+      await peerA.page.getByRole("button", { name: "Close dialog" }).click();
+
+      // 2. Bob redeems /s/:token and lands in view-only mode
+      await peerB.page.goto(sharePath);
+      await peerB.page.waitForURL(new RegExp(`/b/${boardId}$`));
+      await expect(peerB.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+      await expect(peerB.page.getByText("You have view-only access to this board.")).toBeVisible();
+      await expect(peerB.page.getByRole("button", { name: "Pen (P)" })).toBeHidden();
+
+      // 3. Max uses = 1 honored: Carol gets invalid/exhausted error on the same link
+      await peerC.page.goto(sharePath);
+      await expect(
+        peerC.page.getByText("This link is invalid, expired or has been revoked."),
+      ).toBeVisible();
+
+      // 4. Expiry honored: 1-second link expires and rejects Carol
+      const shortLink = await harness.createShareLink(jwtA, boardId, {
+        role: "viewer",
+        expiresInSeconds: 1,
+      });
+      await peerC.page.waitForTimeout(1200);
+      await peerC.page.goto(`/s/${shortLink.token}`);
+      await expect(
+        peerC.page.getByText("This link is invalid, expired or has been revoked."),
+      ).toBeVisible();
+
+      // 4b. Revoked link honored: create via UI, revoke via UI, Carol gets invalid link
+      await peerA.page.getByRole("button", { name: "Share" }).click();
+      await peerA.page.getByLabel("Max uses").fill("");
+      await peerA.page.getByRole("button", { name: "Create link" }).click();
+      const revocableUrl = await peerA.page.getByLabel("Share link URL").inputValue();
+      const revocablePath = new URL(revocableUrl).pathname;
+      await peerA.page.getByRole("button", { name: "Revoke" }).first().click();
+      await expect(
+        peerA.page.getByRole("dialog").getByText("Revoked", { exact: true }),
+      ).toBeVisible();
+      await peerA.page.getByRole("button", { name: "Close dialog" }).click();
+
+      await peerC.page.goto(revocablePath);
+      await expect(
+        peerC.page.getByText("This link is invalid, expired or has been revoked."),
+      ).toBeVisible();
+
+      // 5. Viewer Bob cannot modify via UI shortcuts/drag
+      const canvasB = peerB.page.getByLabel("Interactive whiteboard canvas");
+      const boxB = await canvasB.boundingBox();
+      expect(boxB).not.toBeNull();
+      if (boxB === null) return;
+      await peerB.page.keyboard.press("p");
+      await expect(peerB.page.getByRole("button", { name: "Pen (P)" })).toBeHidden();
+      await peerB.page.mouse.move(boxB.x + 120, boxB.y + 120);
+      await peerB.page.mouse.down();
+      await peerB.page.mouse.move(boxB.x + 220, boxB.y + 180, { steps: 3 });
+      await peerB.page.mouse.up();
+      await expect(
+        peerA.page.getByText("Pick a tool and start drawing. Press ? for shortcuts."),
+      ).toBeVisible();
+
+      // 6. Forged WS 0x02 UPDATE frame from viewer is dropped and counted server-side
+      const beforeDropped = parsePrometheusCounter(
+        await harness.getMetricsText(),
+        "ws_viewer_writes_dropped_total",
+      );
+
+      const forgedDoc = new Y.Doc();
+      const objects = forgedDoc.getMap("objects");
+      objects.set("forged-rect", {
+        id: "forged-rect",
+        type: "rect",
+        x: 10,
+        y: 10,
+        w: 100,
+        h: 80,
+        rotation: 0,
+        z: "a0",
+        createdBy: userBId,
+        fill: "transparent",
+        stroke: "#111827",
+        strokeWidth: 2,
+      });
+      const forgedUpdate = Array.from(Y.encodeStateAsUpdate(forgedDoc));
+      const wsTicket = await harness.createWsTicket(jwtB, boardId);
+
+      const controlCode = await peerB.page.evaluate(
+        async ({ wsUrl, updateBytes }) => {
+          return await new Promise<string>((resolve, reject) => {
+            const ws = new WebSocket(wsUrl);
+            ws.binaryType = "arraybuffer";
+            const timer = setTimeout(() => {
+              ws.close();
+              reject(new Error("Timed out waiting for CONTROL read_only"));
+            }, 3000);
+
+            ws.onopen = () => {
+              const frame = new Uint8Array(1 + updateBytes.length);
+              frame[0] = 0x02;
+              frame.set(updateBytes, 1);
+              ws.send(frame);
+            };
+            ws.onmessage = (event) => {
+              const bytes = new Uint8Array(event.data as ArrayBuffer);
+              if (bytes[0] === 0x20) {
+                const json = JSON.parse(new TextDecoder().decode(bytes.subarray(1))) as {
+                  code?: string;
+                };
+                clearTimeout(timer);
+                ws.close();
+                resolve(json.code ?? "");
+              }
+            };
+            ws.onerror = () => {
+              clearTimeout(timer);
+              reject(new Error("Forged WebSocket connection error"));
+            };
+          });
+        },
+        { wsUrl: wsTicket.wsUrl, updateBytes: forgedUpdate },
+      );
+
+      expect(controlCode).toBe("read_only");
+      await expect(
+        peerA.page.getByText("Pick a tool and start drawing. Press ? for shortcuts."),
+      ).toBeVisible();
+
+      const afterDropped = parsePrometheusCounter(
+        await harness.getMetricsText(),
+        "ws_viewer_writes_dropped_total",
+      );
+      expect(afterDropped).toBeGreaterThan(beforeDropped);
+    } finally {
+      await peerA.context.close();
+      await peerB.context.close();
+      await peerC.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
+    }
+  });
+
+  test("Scenario 6: live downgrade editor->viewer and revoke while connected closes within 2 s", async ({
+    browser,
+  }) => {
+    const boardId = await createSharedBoard("E2E Phase 11 Live ACL");
+    const peerA = await openUserContext(browser, harness, {
+      id: userAId,
+      name: "Alice",
+      jwt: jwtA,
+    });
+    const peerB = await openUserContext(browser, harness, { id: userBId, name: "Bob", jwt: jwtB });
+
+    try {
+      await Promise.all([peerA.page.goto(`/b/${boardId}`), peerB.page.goto(`/b/${boardId}`)]);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+      await expect(peerB.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+      await expect(peerB.page.getByRole("button", { name: "Pen (P)" })).toBeVisible();
+
+      // 1. Alice downgrades Bob from editor -> viewer via Share dialog
+      await peerA.page.getByRole("button", { name: "Share" }).click();
+      await expect(peerA.page.getByLabel("Role for Bob")).toBeVisible();
+      await peerA.page.getByLabel("Role for Bob").selectOption("viewer");
+
+      await expect(
+        peerB.page
+          .getByRole("region", { name: "Drawing tools" })
+          .getByText("You have view-only access to this board."),
+      ).toBeVisible({
+        timeout: 2000,
+      });
+      await expect(peerB.page.getByRole("button", { name: "Pen (P)" })).toBeHidden();
+
+      // 2. Alice revokes Bob while connected -> Bob disconnects with 4403 within 2 s
+      await peerA.page.getByRole("button", { name: "Remove Bob" }).click();
+      await expect(peerA.page.getByRole("dialog", { name: "Remove Bob?" })).toBeVisible();
+      const revokedAt = Date.now();
+      await peerA.page.getByRole("button", { name: "Remove member" }).click();
+
+      await expect(peerB.page.getByTestId("connection-status-chip")).toHaveAttribute(
+        "data-status",
+        "disconnected",
+        { timeout: 2000 },
+      );
+      expect(Date.now() - revokedAt).toBeLessThan(2000);
+      await expect(
+        peerB.page
+          .getByText(
+            "You no longer have access to this board. Your local copy stays on this device until you close it.",
+          )
+          .first(),
+      ).toBeVisible();
+
+      // Reloading the board as revoked Bob yields 404/no-access banner
+      await peerB.page.reload();
+      await expect(
+        peerB.page.getByText("This board doesn't exist, or you don't have access to it."),
+      ).toBeVisible();
     } finally {
       await peerA.context.close();
       await peerB.context.close();

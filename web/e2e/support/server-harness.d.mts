@@ -8,6 +8,18 @@ export interface CreatedBoard {
   readonly title: string;
 }
 
+export interface CreatedShareLink {
+  readonly id: string;
+  readonly token: string;
+  readonly url: string;
+}
+
+export interface WsTicket {
+  readonly ticket: string;
+  readonly expiresAt: string;
+  readonly wsUrl: string;
+}
+
 export interface RealtimeTestHarness {
   readonly httpBaseUrl: string;
   readonly httpHost: string;
@@ -21,6 +33,17 @@ export interface RealtimeTestHarness {
     userId: string,
     role: "editor" | "viewer",
   ) => Promise<void>;
+  readonly createShareLink: (
+    ownerJwt: string,
+    boardId: string,
+    input: {
+      readonly role: "editor" | "viewer";
+      readonly expiresInSeconds?: number;
+      readonly maxUses?: number;
+    },
+  ) => Promise<CreatedShareLink>;
+  readonly createWsTicket: (jwt: string, boardId: string) => Promise<WsTicket>;
+  readonly getMetricsText: () => Promise<string>;
   readonly killServer: () => Promise<void>;
   readonly restartServer: () => Promise<void>;
   readonly stop: () => Promise<void>;

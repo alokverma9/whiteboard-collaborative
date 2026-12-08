@@ -1338,3 +1338,50 @@ async fn post_apply_object_cap_disconnects_offender_and_locks_room_read_only() {
     in_p.send(WsMessage::Close(None)).await.unwrap();
     assert_eq!(conn_p.await.unwrap(), CloseReason::Normal);
 }
+
+#[tokio::test]
+async fn compaction_triggers_on_tail_bytes_threshold() {
+    let board_id = BoardId::new_v7();
+    let persistence = Arc::new(RecordingPersistence::new(board_id));
+    let cfg = RoomConfig {
+        flush_interval: Duration::from_millis(20),
+        flush_threshold_bytes: 1,
+        compaction_tail_rows: 1000,
+        compaction_tail_bytes: 40,
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::with_persistence(cfg.clone(), Arc::clone(&persistence) as _);
+
+    let sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "ByteCompactor".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+
+    let big_update = make_object_insert_v1(&"byte_compaction_key_1234567890".repeat(3));
+    let frame = Frame::Update(big_update);
+    let raw = frame.encode(cfg.max_frame_bytes).unwrap();
+    sub.room
+        .send(inkroom_realtime::room::RoomCommand::InboundFrame {
+            conn_id: sub.conn_id,
+            frame,
+            raw,
+        })
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while persistence.snapshots.lock().unwrap().is_empty() {
+            persistence.snapshot_notify.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(persistence.snapshots.lock().unwrap()[0].object_count, 1);
+}

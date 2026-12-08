@@ -10,9 +10,9 @@ use inkroom_core::{
     plans::PlanTier,
 };
 use inkroom_store::{
-    BoardCursor, BoardRepo, BoardScope, CreateBoard, CreateShareLink, MemberRepo, PgPool,
-    PoolConfig, RedeemShareLinkOutcome, RemoveMemberOutcome, ShareLinkRepo, StoreError, UpsertUser,
-    UserRepo, check_health, connect_pool,
+    BlobStore, BoardCursor, BoardRepo, BoardScope, BoardUpdatesRepo, CreateBoard, CreateShareLink,
+    MemberRepo, PgPool, PoolConfig, RedeemShareLinkOutcome, RemoveMemberOutcome, ShareLinkRepo,
+    StoreError, UpsertUser, UserRepo, check_health, connect_pool, snapshot_key,
 };
 use time::{Duration as TimeDuration, OffsetDateTime};
 
@@ -629,4 +629,108 @@ async fn board_pagination_scope_and_share_link_repo_behave_correctly(pool: PgPoo
             .unwrap(),
         RemoveMemberOutcome::Removed
     );
+}
+
+#[tokio::test]
+async fn blob_store_local_and_memory_round_trip_snapshots() {
+    let board_id = BoardId::new_v7();
+    let expected_key = format!("boards/{board_id}/snapshots/1700000000123.bin");
+    assert_eq!(snapshot_key(board_id, 1_700_000_000_123), expected_key);
+
+    // InMemory backend round-trip + missing key
+    let mem = BlobStore::in_memory();
+    mem.check_health(Duration::from_secs(2)).await.unwrap();
+    let payload = bytes::Bytes::from_static(b"\x01\x02v2-snapshot-bytes");
+    let key = mem
+        .put_snapshot(board_id, 1_700_000_000_123, payload.clone())
+        .await
+        .unwrap();
+    assert_eq!(key, expected_key);
+    assert_eq!(mem.get_snapshot(&key).await.unwrap(), payload);
+    assert!(matches!(
+        mem.get_snapshot("boards/missing/snapshots/1.bin").await,
+        Err(StoreError::NotFound)
+    ));
+
+    // LocalFileSystem backend via file:// URL
+    let unique = format!(
+        "inkroom-blob-test-{}-{}",
+        std::process::id(),
+        board_id.as_uuid()
+    );
+    let temp_dir = std::env::temp_dir().join(unique);
+    let url = format!("file://{}", temp_dir.display());
+    let local = BlobStore::from_url(&url).unwrap();
+    local.check_health(Duration::from_secs(2)).await.unwrap();
+
+    let local_key = local
+        .put_snapshot(board_id, 1_700_000_000_456, payload.clone())
+        .await
+        .unwrap();
+    assert_eq!(local.get_snapshot(&local_key).await.unwrap(), payload);
+    assert!(temp_dir.join(&local_key).is_file());
+
+    // Health check fails if backing directory is removed.
+    std::fs::remove_dir_all(&temp_dir).unwrap();
+    assert!(local.check_health(Duration::from_secs(2)).await.is_err());
+}
+
+#[sqlx::test(migrator = "inkroom_store::MIGRATOR")]
+async fn board_updates_repo_appends_loads_and_compacts(pool: PgPool) {
+    let alice = seed_user(&pool, "clerk_updates_alice", "Alice").await;
+    let board = BoardRepo::create(
+        &pool,
+        CreateBoard {
+            owner_id: alice.id,
+            workspace_id: None,
+            title: "Persisted Board".to_owned(),
+            visibility: BoardVisibility::Private,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (initial_state, initial_tail) = BoardUpdatesRepo::load_persistence_state(&pool, board.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial_state.snapshot_key, None);
+    assert_eq!(initial_state.snapshot_update_id, 0);
+    assert_eq!(initial_state.effective_plan, PlanTier::Free);
+    assert_eq!(initial_tail.len(), 0);
+
+    let id1 = BoardUpdatesRepo::append_update(&pool, board.id, b"u1", 2)
+        .await
+        .unwrap();
+    let id2 = BoardUpdatesRepo::append_update(&pool, board.id, b"u2", 5)
+        .await
+        .unwrap();
+    assert!(id2 > id1);
+
+    let (mid_state, mid_tail) = BoardUpdatesRepo::load_persistence_state(&pool, board.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(mid_state.object_count, 5);
+    assert_eq!(mid_tail.len(), 2);
+    assert_eq!(mid_tail[0].id, id1);
+    assert_eq!(mid_tail[0].data.as_ref(), b"u1");
+    assert_eq!(mid_tail[1].id, id2);
+    assert_eq!(mid_tail[1].data.as_ref(), b"u2");
+
+    // Compact through id1; id2 remains in tail.
+    let key1 = snapshot_key(board.id, 1001);
+    BoardUpdatesRepo::record_compaction(&pool, board.id, &key1, id1, 5, 128)
+        .await
+        .unwrap();
+
+    let (after_state, after_tail) = BoardUpdatesRepo::load_persistence_state(&pool, board.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_state.snapshot_key.as_deref(), Some(key1.as_str()));
+    assert_eq!(after_state.snapshot_update_id, id1);
+    assert_eq!(after_state.size_bytes, 128);
+    assert_eq!(after_tail.len(), 1);
+    assert_eq!(after_tail[0].id, id2);
 }

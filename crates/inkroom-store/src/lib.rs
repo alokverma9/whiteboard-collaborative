@@ -2,15 +2,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod blob;
 pub mod error;
 pub mod pool;
 pub mod repos;
 
+pub use blob::{BlobStore, snapshot_key};
 pub use error::StoreError;
 pub use pool::{
     MIGRATOR, PoolConfig, check_health, connect_pool, connect_pool_lazy, run_migrations,
 };
 pub use repos::{
+    board_updates::{BoardPersistenceState, BoardUpdateRow, BoardUpdatesRepo},
     boards::{
         AuthorizedBoardContext, Board, BoardCursor, BoardPage, BoardRepo, BoardScope,
         BoardWithRole, CreateBoard,

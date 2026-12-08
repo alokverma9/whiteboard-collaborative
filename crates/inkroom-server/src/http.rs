@@ -17,7 +17,7 @@ use inkroom_core::{
     plans::{PlanLimits, PlanTier, all_plans},
 };
 use inkroom_realtime::room::{RoomConfig, RoomRegistry};
-use inkroom_store::{PgPool, UserRepo, check_health, connect_pool_lazy};
+use inkroom_store::{BlobStore, PgPool, UserRepo, check_health, connect_pool_lazy};
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use tower::ServiceBuilder;
@@ -56,6 +56,7 @@ const DEFAULT_PUBLIC_APP_ORIGIN: &str = "http://localhost:5173";
 #[derive(Clone)]
 pub struct AppState {
     db_pool: Option<PgPool>,
+    blob_store: Option<BlobStore>,
     health_check_timeout: Duration,
     auth: Option<JwtValidator>,
     public_app_origin: String,
@@ -71,6 +72,7 @@ impl AppState {
     pub fn with_pool(db_pool: PgPool, health_check_timeout: Duration) -> Self {
         Self {
             db_pool: Some(db_pool),
+            blob_store: Some(BlobStore::in_memory()),
             health_check_timeout,
             auth: None,
             public_app_origin: DEFAULT_PUBLIC_APP_ORIGIN.to_owned(),
@@ -84,8 +86,16 @@ impl AppState {
 
     /// Create application state backed by a live `PostgreSQL` pool and [`Config`].
     pub fn with_pool_and_config(db_pool: PgPool, config: &Config) -> Self {
+        let blob_store = match BlobStore::from_url(&config.blob_store_url) {
+            Ok(store) => Some(store),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to initialize blob store");
+                None
+            }
+        };
         Self {
             db_pool: Some(db_pool),
+            blob_store,
             health_check_timeout: config.db_pool.health_check_timeout,
             auth: build_validator_from_config(config),
             public_app_origin: resolve_public_app_origin(config),
@@ -140,6 +150,18 @@ impl AppState {
     pub fn with_max_connections_per_ip(mut self, max_per_ip: usize) -> Self {
         self.ip_tracker = IpConnectionTracker::new(max_per_ip);
         self
+    }
+
+    /// Override the object storage adapter (used in integration tests).
+    #[must_use]
+    pub fn with_blob_store(mut self, blob_store: BlobStore) -> Self {
+        self.blob_store = Some(blob_store);
+        self
+    }
+
+    /// Return the configured [`BlobStore`], if initialized.
+    pub fn blob_store(&self) -> Option<&BlobStore> {
+        self.blob_store.as_ref()
     }
 
     /// Return the configured [`PgPool`], if initialized.
@@ -197,8 +219,16 @@ impl AppState {
                 None
             }
         };
+        let blob_store = match BlobStore::from_url(&config.blob_store_url) {
+            Ok(store) => Some(store),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to initialize blob store");
+                None
+            }
+        };
         Self {
             db_pool,
+            blob_store,
             health_check_timeout: config.db_pool.health_check_timeout,
             auth: build_validator_from_config(config),
             public_app_origin: resolve_public_app_origin(config),
@@ -498,6 +528,21 @@ async fn readyz(State(state): State<AppState>) -> Result<Json<StatusResponse>, A
 
     if let Err(err) = check_health(pool, state.health_check_timeout).await {
         tracing::warn!(error = %err, "database readiness probe failed");
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            "Service dependencies are not ready.",
+        ));
+    }
+
+    let Some(blob_store) = state.blob_store.as_ref() else {
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            "Blob store is not initialized.",
+        ));
+    };
+
+    if let Err(err) = blob_store.check_health(state.health_check_timeout).await {
+        tracing::warn!(error = %err, "blob store readiness probe failed");
         return Err(AppError::new(
             ErrorCode::Busy,
             "Service dependencies are not ready.",

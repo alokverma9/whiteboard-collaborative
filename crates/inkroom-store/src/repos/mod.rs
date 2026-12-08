@@ -1,5 +1,6 @@
 //! Explicit bind-parameter `PostgreSQL` repositories.
 
+pub mod board_updates;
 pub mod boards;
 pub mod members;
 pub mod share_links;

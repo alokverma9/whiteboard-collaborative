@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE boards\n            SET snapshot_key = $2,\n                snapshot_update_id = GREATEST(snapshot_update_id, $3),\n                object_count = $4,\n                size_bytes = $5,\n                updated_at = now(),\n                last_active_at = now()\n            WHERE id = $1\n              AND deleted_at IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "585894ace6242302f2834a77a0500ffee22f25e4d9c51aa9fe858ef02814e604"
+}

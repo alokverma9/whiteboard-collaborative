@@ -46,6 +46,14 @@ pub enum StoreError {
     /// Health check or database probe timed out.
     #[error("database operation timed out")]
     Timeout,
+
+    /// Object storage backend error.
+    #[error("blob store error: {0}")]
+    Blob(#[from] object_store::Error),
+
+    /// Invalid object storage path/key.
+    #[error("invalid blob path: {0}")]
+    BlobPath(#[from] object_store::path::Error),
 }
 
 impl StoreError {

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n            UPDATE boards\n            SET object_count = $2,\n                updated_at = now(),\n                last_active_at = now()\n            WHERE id = $1\n              AND deleted_at IS NULL\n            ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "bce52f072fc3a24863c61e7fad67f9a04dca0bd6ed640815a78531b9ac3f7170"
+}

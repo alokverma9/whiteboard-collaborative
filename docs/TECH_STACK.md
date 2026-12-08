@@ -83,3 +83,4 @@ for ticket auth and extra message types), `localStorage` for tokens, any CDN-loa
 | react / vite / yjs | `react 19.3.1` / `vite 8.4.1` / `yjs 13.6.33` (`zustand 5.1.0`, `rbush 4.0.1`, `typescript 6.0.3`, `tailwindcss 4.3.5`, `vitest 5.1.2`) | 2026-12-08 |
 | web shell (P05) | `@clerk/react 6.20.1`, `react-router 7.18.7`, `@tanstack/react-query 5.108.6`, `radix-ui 1.8.3`, `lucide-react 1.88.0`, `zod 4.6.7`, `@playwright/test 1.65.2`, `axe-core 4.14.1` | 2026-12-08 |
 | postgres image | `postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73` | 2026-12-08 |
+| object storage (P09) | `object_store 0.14.2` (`LocalFileSystem` / `InMemory`) | 2026-12-08 |

@@ -12,4 +12,18 @@ description = "Realtime WebSocket protocol codec, room actor, presence, and back
 workspace = true
 
 [dependencies]
+bytes.workspace = true
+governor.workspace = true
 inkroom-core.workspace = true
+metrics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+yrs.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

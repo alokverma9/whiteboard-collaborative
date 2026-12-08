@@ -1,6 +1,11 @@
 //! Realtime WebSocket protocol codec, room actor, presence, and backpressure for Inkroom.
+//!
+//! `inkroom-realtime` never touches the database (`docs/ARCHITECTURE.md` §2).
 
 #![forbid(unsafe_code)]
+
+pub mod protocol;
+mod yjs_guard;
 
 /// Returns the core domain version wired into the realtime crate.
 pub fn core_version() -> &'static str {

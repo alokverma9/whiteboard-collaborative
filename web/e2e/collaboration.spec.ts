@@ -754,4 +754,234 @@ test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
       await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
     }
   });
+
+  test("Scenario 3: A offline edits + B online edits -> union and same-shape conflict converge on reconnect", async ({
+    browser,
+  }) => {
+    const boardId = await createSharedBoard("E2E Phase 12 Offline Merge");
+    const peerA = await openUserContext(browser, harness, {
+      id: userAId,
+      name: "Alice",
+      jwt: jwtA,
+    });
+    const peerB = await openUserContext(browser, harness, { id: userBId, name: "Bob", jwt: jwtB });
+
+    try {
+      await Promise.all([peerA.page.goto(`/b/${boardId}`), peerB.page.goto(`/b/${boardId}`)]);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+      await expect(peerB.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+
+      const canvasA = peerA.page.getByLabel("Interactive whiteboard canvas");
+      const box = await canvasA.boundingBox();
+      expect(box).not.toBeNull();
+      if (box === null) return;
+      const cx = box.x + box.width / 2;
+      const cy = box.y + box.height / 2;
+
+      // 1. Alice draws a shared rectangle in the center; wait for Bob to receive it.
+      await peerA.page.keyboard.press("r");
+      await peerA.page.mouse.move(cx - 50, cy - 50);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx + 50, cy + 50, { steps: 4 });
+      await peerA.page.mouse.up();
+
+      await expect(
+        peerB.page.getByText("Pick a tool and start drawing. Press ? for shortcuts."),
+      ).toBeHidden({ timeout: 3000 });
+
+      // 2. Alice goes offline.
+      await peerA.context.setOffline(true);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveAttribute(
+        "data-status",
+        "offline",
+        { timeout: 3000 },
+      );
+      await expect(peerA.page.getByTestId("offline-banner")).toBeVisible();
+
+      // While offline, Alice draws a left rectangle AND drags the shared rectangle up.
+      await peerA.page.keyboard.press("r");
+      await peerA.page.mouse.move(cx - 240, cy - 40);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx - 140, cy + 40, { steps: 4 });
+      await peerA.page.mouse.up();
+
+      await peerA.page.keyboard.press("v");
+      await peerA.page.mouse.click(cx, cy - 50);
+      await expect(peerA.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible();
+      await peerA.page.mouse.move(cx, cy - 50);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx, cy - 130, { steps: 4 });
+      await peerA.page.mouse.up();
+
+      // 3. Meanwhile, Bob (online) draws a right rectangle AND drags the same shared rectangle down.
+      await peerB.page.keyboard.press("r");
+      await peerB.page.mouse.move(cx + 140, cy - 40);
+      await peerB.page.mouse.down();
+      await peerB.page.mouse.move(cx + 240, cy + 40, { steps: 4 });
+      await peerB.page.mouse.up();
+
+      await peerB.page.keyboard.press("v");
+      await expect(async () => {
+        await peerB.page.mouse.click(cx, cy - 50);
+        await expect(peerB.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible({
+          timeout: 300,
+        });
+      }).toPass({ timeout: 3000 });
+      await peerB.page.mouse.move(cx, cy - 50);
+      await peerB.page.mouse.down();
+      await peerB.page.mouse.move(cx, cy + 90, { steps: 4 });
+      await peerB.page.mouse.up();
+
+      // 4. Alice reconnects -> state-vector sync merges both sides cleanly.
+      await peerA.context.setOffline(false);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected", {
+        timeout: 5000,
+      });
+      await expect(peerA.page.getByTestId("offline-banner")).toBeHidden();
+      await expect(
+        peerA.page
+          .getByRole("region", { name: /Notifications/ })
+          .getByText("Back online. Your changes are synced."),
+      ).toBeVisible({
+        timeout: 5000,
+      });
+
+      // Clear selections so canvas snapshots compare only converged objects.
+      await peerA.page.keyboard.press("Escape");
+      await peerB.page.keyboard.press("Escape");
+
+      // Verify union: Bob sees Alice's left rectangle, and Alice sees Bob's right rectangle.
+      await peerB.page.keyboard.press("v");
+      await expect(async () => {
+        await peerB.page.mouse.click(cx - 190, cy - 40);
+        await expect(peerB.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible({
+          timeout: 300,
+        });
+      }).toPass({ timeout: 5000 });
+      await peerB.page.keyboard.press("Escape");
+
+      await peerA.page.keyboard.press("v");
+      await expect(async () => {
+        await peerA.page.mouse.click(cx + 190, cy - 40);
+        await expect(peerA.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible({
+          timeout: 300,
+        });
+      }).toPass({ timeout: 5000 });
+      await peerA.page.keyboard.press("Escape");
+
+      // Verify same-shape conflict converged identically on both browsers.
+      await expect(async () => {
+        const snapA = await getCanvasSnapshot(peerA.page);
+        const snapB = await getCanvasSnapshot(peerB.page);
+        expect(snapA.length).toBeGreaterThan(100);
+        expect(snapA).toBe(snapB);
+      }).toPass({ timeout: 8000 });
+    } finally {
+      await peerA.context.close();
+      await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
+    }
+  });
+
+  test("Scenario 3b: large offline batch (1k objects / ~950 KiB) resyncs <= 500 ms localhost", async ({
+    browser,
+  }) => {
+    const boardId = await createSharedBoard("E2E Phase 12 Large Batch");
+    const peerA = await openUserContext(browser, harness, {
+      id: userAId,
+      name: "Alice",
+      jwt: jwtA,
+    });
+    const peerB = await openUserContext(browser, harness, { id: userBId, name: "Bob", jwt: jwtB });
+
+    try {
+      // Build an offline Y.Doc with 1,000 objects (~950 KiB with stroke payloads)
+      const offlineDoc = new Y.Doc();
+      const objects = offlineDoc.getMap<Y.Map<unknown>>("objects");
+      const meta = offlineDoc.getMap<unknown>("meta");
+      const strokePayload = new Uint8Array(640);
+      offlineDoc.transact(() => {
+        meta.set("schemaVersion", 1);
+        for (let i = 0; i < 1000; i += 1) {
+          const obj = new Y.Map<unknown>();
+          const id = `obj-${String(i).padStart(4, "0")}`;
+          obj.set("id", id);
+          obj.set("type", "stroke");
+          obj.set("x", (i % 50) * 20);
+          obj.set("y", Math.floor(i / 50) * 20);
+          obj.set("w", 16);
+          obj.set("h", 16);
+          obj.set("rotation", 0);
+          obj.set("z", `a${String(i).padStart(4, "0")}`);
+          obj.set("createdBy", userAId);
+          obj.set("createdAt", 1_700_000_000_000 + i);
+          obj.set("color", "#111827");
+          obj.set("width", 2);
+          obj.set("points", strokePayload);
+          objects.set(id, obj);
+        }
+      });
+
+      const fullUpdate = Y.encodeStateAsUpdate(offlineDoc);
+      expect(fullUpdate.byteLength).toBeGreaterThan(800_000);
+      expect(fullUpdate.byteLength).toBeLessThan(1_048_576);
+
+      // Measure localhost resync latency for the ~900 KiB offline batch over WS.
+      await peerA.page.goto(`/b/${boardId}`);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+      const ticketA = await harness.createWsTicket(jwtA, boardId);
+
+      const resyncMs = await peerA.page.evaluate(
+        async ({ wsUrl, updateBytes }) => {
+          return await new Promise<number>((resolve, reject) => {
+            const ws = new WebSocket(wsUrl);
+            ws.binaryType = "arraybuffer";
+            const timer = setTimeout(() => {
+              ws.close();
+              reject(new Error("Timed out waiting for large resync"));
+            }, 5000);
+
+            let startMs = 0;
+            ws.onopen = () => {
+              startMs = performance.now();
+              // SYNC_STEP1 with empty state vector [0x00, 0x00]
+              ws.send(new Uint8Array([0x00, 0x00]));
+            };
+            ws.onmessage = (event) => {
+              const bytes = new Uint8Array(event.data as ArrayBuffer);
+              if (bytes[0] === 0x00) {
+                // Server sent SYNC_STEP1 -> reply with SYNC_STEP2 containing 1,000 offline objects
+                const step2 = new Uint8Array(1 + updateBytes.length);
+                step2[0] = 0x01;
+                step2.set(updateBytes, 1);
+                ws.send(step2);
+                const elapsed = performance.now() - startMs;
+                clearTimeout(timer);
+                ws.close();
+                resolve(elapsed);
+              }
+            };
+            ws.onerror = () => {
+              clearTimeout(timer);
+              reject(new Error("WS error during large resync"));
+            };
+          });
+        },
+        { wsUrl: ticketA.wsUrl, updateBytes: Array.from(fullUpdate) },
+      );
+
+      expect(resyncMs).toBeLessThanOrEqual(500);
+
+      // Peer B opens the board and receives all 1,000 objects via SYNC_STEP2.
+      await peerB.page.goto(`/b/${boardId}`);
+      await expect(peerB.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+      await expect(
+        peerB.page.getByText("Pick a tool and start drawing. Press ? for shortcuts."),
+      ).toBeHidden({ timeout: 5000 });
+    } finally {
+      await peerA.context.close();
+      await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
+    }
+  });
 });

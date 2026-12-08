@@ -41,6 +41,7 @@ use crate::{
         AppError, ErrorCode, fallback_404, fallback_405, handle_panic, normalize_problem_responses,
     },
     members::{delete_member, list_members, put_member},
+    persistence::ServerRoomPersistence,
     share_links::{
         RedeemRateLimiter, create_share_link, default_redeem_limiter, list_share_links,
         redeem_share_link, revoke_share_link,
@@ -70,16 +71,21 @@ pub struct AppState {
 impl AppState {
     /// Create application state backed by a live `PostgreSQL` pool.
     pub fn with_pool(db_pool: PgPool, health_check_timeout: Duration) -> Self {
+        let blob_store = BlobStore::in_memory();
+        let persistence = Arc::new(ServerRoomPersistence::new(
+            db_pool.clone(),
+            blob_store.clone(),
+        ));
         Self {
             db_pool: Some(db_pool),
-            blob_store: Some(BlobStore::in_memory()),
+            blob_store: Some(blob_store),
             health_check_timeout,
             auth: None,
             public_app_origin: DEFAULT_PUBLIC_APP_ORIGIN.to_owned(),
             allowed_origins: Arc::new(vec![DEFAULT_PUBLIC_APP_ORIGIN.to_owned()]),
             redeem_limiter: default_redeem_limiter(),
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
-            rooms: RoomRegistry::new(RoomConfig::default()),
+            rooms: RoomRegistry::with_persistence(RoomConfig::default(), persistence),
             ip_tracker: IpConnectionTracker::new(20),
         }
     }
@@ -93,6 +99,14 @@ impl AppState {
                 None
             }
         };
+        let room_config = room_config_from_server_config(config);
+        let rooms = match &blob_store {
+            Some(store) => RoomRegistry::with_persistence(
+                room_config,
+                Arc::new(ServerRoomPersistence::new(db_pool.clone(), store.clone())),
+            ),
+            None => RoomRegistry::new(room_config),
+        };
         Self {
             db_pool: Some(db_pool),
             blob_store,
@@ -102,7 +116,7 @@ impl AppState {
             allowed_origins: Arc::new(extract_allowed_origins(config)),
             redeem_limiter: default_redeem_limiter(),
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
-            rooms: RoomRegistry::new(room_config_from_server_config(config)),
+            rooms,
             ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
         }
     }
@@ -226,6 +240,14 @@ impl AppState {
                 None
             }
         };
+        let room_config = room_config_from_server_config(config);
+        let rooms = match (&db_pool, &blob_store) {
+            (Some(pool), Some(store)) => RoomRegistry::with_persistence(
+                room_config,
+                Arc::new(ServerRoomPersistence::new(pool.clone(), store.clone())),
+            ),
+            _ => RoomRegistry::new(room_config),
+        };
         Self {
             db_pool,
             blob_store,
@@ -235,7 +257,7 @@ impl AppState {
             allowed_origins: Arc::new(extract_allowed_origins(config)),
             redeem_limiter: default_redeem_limiter(),
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
-            rooms: RoomRegistry::new(room_config_from_server_config(config)),
+            rooms,
             ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
         }
     }

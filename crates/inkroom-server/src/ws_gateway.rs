@@ -202,7 +202,12 @@ async fn handle_ws_socket(
             metrics::record_disconnect(CloseReason::RateLimitedOrTooManyConnections.metric_label());
             return;
         }
-        Err(JoinError::RegistryAtCapacity | JoinError::RoomClosed) => {
+        Err(JoinError::BoardNotFound) => {
+            close_with_reason(&mut socket, CloseReason::BoardNotFoundOrDeleted).await;
+            metrics::record_disconnect(CloseReason::BoardNotFoundOrDeleted.metric_label());
+            return;
+        }
+        Err(JoinError::RegistryAtCapacity | JoinError::RoomClosed | JoinError::LoadFailed) => {
             close_with_reason(&mut socket, CloseReason::Backpressure).await;
             metrics::record_disconnect(CloseReason::Backpressure.metric_label());
             return;

@@ -12,6 +12,7 @@ pub mod config;
 pub mod error;
 pub mod http;
 pub mod members;
+pub mod persistence;
 pub mod server;
 pub mod share_links;
 pub mod telemetry;

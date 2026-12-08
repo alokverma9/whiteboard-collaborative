@@ -22,6 +22,7 @@ use yrs::{Doc, Options, ReadTxn, Transact, updates::encoder::Encode};
 
 use crate::{
     metrics,
+    persistence::{LoadedRoomState, PersistenceError, RoomPersistence, build_doc_from_loaded},
     protocol::{
         ControlCode, ControlMessage, DEFAULT_MAX_FRAME_BYTES, Frame, FrameType,
         MAX_PRESENCE_CURSORS, MAX_PRESENCE_JOINS, MAX_PRESENCE_LEAVES, PresenceBatch,
@@ -64,6 +65,22 @@ pub struct RoomConfig {
     pub max_strikes: u32,
     /// Bounded inbound command channel capacity per room actor.
     pub room_command_queue_cap: usize,
+    /// Write-behind persistence flush interval (default 1 s).
+    pub flush_interval: Duration,
+    /// Write-behind byte threshold triggering an immediate flush (default 64 KiB).
+    pub flush_threshold_bytes: usize,
+    /// Maximum buffered unpersisted update bytes per room before pausing writes (default 8 MiB).
+    pub max_pending_persist_bytes: usize,
+    /// Base backoff duration when persistence flush fails (default 250 ms).
+    pub persist_retry_base: Duration,
+    /// Maximum backoff duration when persistence flush fails (default 30 s).
+    pub persist_retry_max: Duration,
+    /// Uncompacted `board_updates` row threshold triggering snapshot compaction (default 500).
+    pub compaction_tail_rows: usize,
+    /// Uncompacted `board_updates` byte threshold triggering snapshot compaction (default 2 MiB).
+    pub compaction_tail_bytes: usize,
+    /// Maximum time allowed for flushing all active rooms during shutdown (default 15 s).
+    pub shutdown_flush_timeout: Duration,
 }
 
 impl Default for RoomConfig {
@@ -82,6 +99,14 @@ impl Default for RoomConfig {
             update_burst: 400,
             max_strikes: 5,
             room_command_queue_cap: 1024,
+            flush_interval: Duration::from_secs(1),
+            flush_threshold_bytes: 64 * 1024,
+            max_pending_persist_bytes: 8 * 1024 * 1024,
+            persist_retry_base: Duration::from_millis(250),
+            persist_retry_max: Duration::from_secs(30),
+            compaction_tail_rows: 500,
+            compaction_tail_bytes: 2 * 1024 * 1024,
+            shutdown_flush_timeout: Duration::from_secs(15),
         }
     }
 }
@@ -135,6 +160,12 @@ pub enum JoinError {
     /// Server reached `max_active_rooms` (`S-16`).
     #[error("server room capacity reached")]
     RegistryAtCapacity,
+    /// Board does not exist or was soft-deleted (`4404`).
+    #[error("board not found or deleted")]
+    BoardNotFound,
+    /// Persisted board state could not be loaded (`1013`).
+    #[error("failed to load persisted board state")]
+    LoadFailed,
 }
 
 /// Live connection subscription returned on a successful room join.
@@ -242,15 +273,30 @@ pub struct RoomRegistry {
     config: RoomConfig,
     rooms: Arc<Mutex<HashMap<BoardId, RegisteredRoom>>>,
     next_instance_id: Arc<AtomicU64>,
+    persistence: Option<Arc<dyn RoomPersistence>>,
 }
 
 impl RoomRegistry {
-    /// Create a new [`RoomRegistry`] with the supplied [`RoomConfig`].
+    /// Create a new in-memory [`RoomRegistry`] with the supplied [`RoomConfig`].
     pub fn new(config: RoomConfig) -> Arc<Self> {
         Arc::new(Self {
             config,
             rooms: Arc::new(Mutex::new(HashMap::new())),
             next_instance_id: Arc::new(AtomicU64::new(1)),
+            persistence: None,
+        })
+    }
+
+    /// Create a [`RoomRegistry`] backed by a [`RoomPersistence`] adapter.
+    pub fn with_persistence(
+        config: RoomConfig,
+        persistence: Arc<dyn RoomPersistence>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            rooms: Arc::new(Mutex::new(HashMap::new())),
+            next_instance_id: Arc::new(AtomicU64::new(1)),
+            persistence: Some(persistence),
         })
     }
 
@@ -306,6 +352,7 @@ impl RoomRegistry {
             cmd_rx,
             self.config.clone(),
             Arc::clone(self),
+            self.persistence.clone(),
         );
         tokio::spawn(actor.run());
 
@@ -443,7 +490,16 @@ struct RoomActor {
     cmd_rx: mpsc::Receiver<RoomCommand>,
     config: RoomConfig,
     registry: Arc<RoomRegistry>,
+    persistence: Option<Arc<dyn RoomPersistence>>,
     doc: Doc,
+    plan_limits: Option<inkroom_core::plans::PlanLimits>,
+    highest_persisted_update_id: i64,
+    tail_rows: usize,
+    tail_bytes: usize,
+    object_count: usize,
+    estimated_doc_bytes: usize,
+    created_at: Instant,
+    first_join_recorded: bool,
     connections: HashMap<u32, PeerEntry>,
     next_conn_id: u32,
     presence_dirty: bool,
@@ -460,6 +516,7 @@ impl RoomActor {
         cmd_rx: mpsc::Receiver<RoomCommand>,
         config: RoomConfig,
         registry: Arc<RoomRegistry>,
+        persistence: Option<Arc<dyn RoomPersistence>>,
     ) -> Self {
         // Garbage collection is explicitly enabled (`skip_gc: false`) per ARCHITECTURE.md §8.
         let doc = Doc::with_options(Options {
@@ -473,7 +530,16 @@ impl RoomActor {
             cmd_rx,
             config,
             registry,
+            persistence,
             doc,
+            plan_limits: None,
+            highest_persisted_update_id: 0,
+            tail_rows: 0,
+            tail_bytes: 0,
+            object_count: 0,
+            estimated_doc_bytes: 0,
+            created_at: Instant::now(),
+            first_join_recorded: false,
             connections: HashMap::new(),
             next_conn_id: 1,
             presence_dirty: false,
@@ -483,7 +549,63 @@ impl RoomActor {
         }
     }
 
+    async fn load_initial_state(&mut self) -> Result<(), JoinError> {
+        let Some(persistence) = self.persistence.clone() else {
+            return Ok(());
+        };
+
+        let loaded: LoadedRoomState = match persistence.load_room(self.board_id).await {
+            Ok(state) => state,
+            Err(PersistenceError::BoardNotFound) => return Err(JoinError::BoardNotFound),
+            Err(PersistenceError::Backend(err)) => {
+                tracing::error!(board_id = %self.board_id, error = %err, "failed to load room state");
+                return Err(JoinError::LoadFailed);
+            }
+        };
+
+        let plan_limits = loaded.plan_limits.clone();
+        let build_result = tokio::task::spawn_blocking(move || build_doc_from_loaded(&loaded))
+            .await
+            .map_err(|err| {
+                tracing::error!(board_id = %self.board_id, error = %err, "room load task panicked");
+                JoinError::LoadFailed
+            })?;
+
+        let (doc, summary) = match build_result {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::error!(board_id = %self.board_id, error = %err, "failed to rebuild doc from persisted state");
+                return Err(JoinError::LoadFailed);
+            }
+        };
+
+        self.doc = doc;
+        self.plan_limits = Some(plan_limits);
+        self.highest_persisted_update_id = summary.highest_update_id;
+        self.tail_rows = summary.tail_rows;
+        self.tail_bytes = summary.tail_bytes;
+        self.object_count = summary.object_count;
+        self.estimated_doc_bytes = summary.doc_bytes;
+        Ok(())
+    }
+
+    async fn fail_queued_joins(&mut self, err: JoinError) {
+        self.registry
+            .remove_on_exit(self.board_id, self.instance_id);
+        self.cmd_rx.close();
+        while let Some(cmd) = self.cmd_rx.recv().await {
+            if let RoomCommand::Join { reply, .. } = cmd {
+                let _ = reply.send(Err(err));
+            }
+        }
+    }
+
     async fn run(mut self) {
+        if let Err(err) = self.load_initial_state().await {
+            self.fail_queued_joins(err).await;
+            return;
+        }
+
         let mut presence_interval = tokio::time::interval(self.config.presence_tick);
         presence_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -671,6 +793,10 @@ impl RoomActor {
         );
         self.idle_since = None;
         metrics::inc_connections_active();
+        if !self.first_join_recorded {
+            self.first_join_recorded = true;
+            metrics::record_first_join(self.created_at.elapsed());
+        }
 
         if self.pending_joins.len() < MAX_PRESENCE_JOINS {
             self.pending_joins.push(join_notice);

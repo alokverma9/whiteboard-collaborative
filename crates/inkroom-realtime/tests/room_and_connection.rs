@@ -4,6 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -539,4 +540,151 @@ async fn biased_select_delivers_reliable_before_lossy() {
 
     in_tx.send(WsMessage::Close(None)).await.unwrap();
     assert_eq!(conn.await.unwrap(), CloseReason::Normal);
+}
+
+#[derive(Default)]
+struct StubPersistence {
+    boards: std::sync::Mutex<
+        std::collections::HashMap<BoardId, inkroom_realtime::persistence::LoadedRoomState>,
+    >,
+}
+
+impl inkroom_realtime::persistence::RoomPersistence for StubPersistence {
+    fn load_room(
+        &self,
+        board_id: BoardId,
+    ) -> inkroom_realtime::persistence::PersistFuture<
+        '_,
+        inkroom_realtime::persistence::LoadedRoomState,
+    > {
+        Box::pin(async move {
+            self.boards
+                .lock()
+                .unwrap()
+                .get(&board_id)
+                .cloned()
+                .ok_or(inkroom_realtime::persistence::PersistenceError::BoardNotFound)
+        })
+    }
+
+    fn append_updates(
+        &self,
+        _board_id: BoardId,
+        _merged_v2: Bytes,
+        _object_count: i32,
+    ) -> inkroom_realtime::persistence::PersistFuture<'_, i64> {
+        Box::pin(async move { Ok(1) })
+    }
+
+    fn save_snapshot_and_compact(
+        &self,
+        _board_id: BoardId,
+        _snapshot_v2: Bytes,
+        _through_update_id: i64,
+        _object_count: i32,
+        _size_bytes: i64,
+    ) -> inkroom_realtime::persistence::PersistFuture<'_, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn room_loads_snapshot_and_tail_on_first_join() {
+    use inkroom_core::plans::PlanTier;
+    use inkroom_realtime::persistence::{LoadedRoomState, PersistedUpdate, encode_doc_v2};
+    use yrs::{Doc, Map, StateVector, Transact, WriteTxn, updates::encoder::Encode};
+
+    // Build a V2 snapshot containing shape_1, then a V2 tail update adding shape_2.
+    let seed_doc = Doc::new();
+    {
+        let mut txn = seed_doc.transact_mut();
+        let objects = txn.get_or_insert_map("objects");
+        objects.insert(&mut txn, "shape_1", "rect");
+    }
+    let snapshot_v2 = encode_doc_v2(&seed_doc);
+    let sv_before_tail = seed_doc.transact().state_vector();
+    {
+        let mut txn = seed_doc.transact_mut();
+        let objects = txn.get_or_insert_map("objects");
+        objects.insert(&mut txn, "shape_2", "ellipse");
+    }
+    let tail_v2 = Bytes::from(
+        seed_doc
+            .transact()
+            .encode_state_as_update_v2(&sv_before_tail),
+    );
+
+    let board_id = BoardId::new_v7();
+    let persistence = Arc::new(StubPersistence::default());
+    persistence.boards.lock().unwrap().insert(
+        board_id,
+        LoadedRoomState {
+            snapshot: Some(snapshot_v2),
+            snapshot_update_id: 10,
+            tail_updates: vec![PersistedUpdate {
+                id: 11,
+                data: tail_v2,
+            }],
+            plan_limits: PlanTier::Free.limits(),
+        },
+    );
+
+    let cfg = RoomConfig::default();
+    let registry = RoomRegistry::with_persistence(cfg.clone(), persistence);
+
+    // Missing board returns BoardNotFound and does not leave a room registered.
+    let missing_res = registry
+        .join(
+            BoardId::new_v7(),
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Ghost".to_owned(),
+                role: Role::Viewer,
+            },
+        )
+        .await;
+    assert!(matches!(missing_res, Err(JoinError::BoardNotFound)));
+    assert_eq!(registry.active_rooms_count(), 0);
+
+    // First join loads snapshot + tail and sends SYNC_STEP2 diff containing both shapes.
+    let mut sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Reader".to_owned(),
+                role: Role::Viewer,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Consume server's initial SYNC_STEP1.
+    let _ = sub.reliable_rx.recv().await.unwrap();
+
+    // Send client's empty state vector to receive full state diff.
+    let client_sv = Bytes::from(StateVector::default().encode_v1());
+    let req_frame = Frame::SyncStep1(client_sv);
+    let raw = req_frame.encode(cfg.max_frame_bytes).unwrap();
+    sub.room
+        .send(inkroom_realtime::room::RoomCommand::InboundFrame {
+            conn_id: sub.conn_id,
+            frame: req_frame,
+            raw,
+        })
+        .await
+        .unwrap();
+
+    let diff_bytes = sub.reliable_rx.recv().await.unwrap();
+    let Frame::SyncStep2(diff_payload) = Frame::decode(&diff_bytes, cfg.max_frame_bytes).unwrap()
+    else {
+        panic!("expected SYNC_STEP2");
+    };
+
+    let client_doc = Doc::new();
+    let diff = inkroom_realtime::protocol::decode_yjs_update(&diff_payload).unwrap();
+    client_doc.transact_mut().apply_update(diff).unwrap();
+    let txn = client_doc.transact();
+    let objects = txn.get_map("objects").unwrap();
+    assert_eq!(objects.len(&txn), 2);
 }

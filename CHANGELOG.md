@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Coalesced per-room presence (`RoomPresence`) in `inkroom-realtime` emitting 20 Hz `0x11 PRESENCE_BATCH` frames (`cursors`, `joins`, `leaves`, late-joiner snapshots, and `hash(userId) % 8` colors from `DESIGN_SYSTEM.md`) exclusively over the drop-oldest lossy queue without persistence (`P10-01`, `D-005`).
+- Extended `0x11 PRESENCE_BATCH` cursor tuples with `u32 selectionHash` (`D-024`) to carry primary remote selection outlines and name tags in `docs/API_SPEC.md`, Rust, and TypeScript codecs.
+- Client presence stack (`features/presence`, `BoardController`, `BoardRenderer`, `BoardEditorPage`) with ≤ 30 Hz throttled `0x10 PRESENCE_LOCAL` sending, smooth cursor interpolation (disabled under `prefers-reduced-motion`), 5 s idle fade-out, WCAG-contrasted cursor name pills hidden when > 12 peers unless hovered, remote selection outlines, header `AvatarStack` (`role="group"`), and `aria-live` join/leave announcements (`P10-02`, `P10-03`).
+- Property, integration, unit, and Playwright E2E coverage verifying coalescing, lossy queue isolation from reliable `UPDATE` delivery, zero presence rows in Postgres/object storage, `< 100 ms` localhost cursor E2E latency, live-region announcements, and presence join/leave lifecycle (`P10-04`).
+
+### Fixed
+
+- Stripped stale `Content-Encoding` / `Transfer-Encoding` headers in `normalize_problem_responses` when rebuilding compressed `AppError` responses into uncompressed `application/problem+json`.
+
 ## [0.4.0] - 2026-12-08
 
 ### Added

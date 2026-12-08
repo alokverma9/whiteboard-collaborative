@@ -89,6 +89,13 @@ function renderDashboard(apiOverrides: Partial<ApiClient>, deleteGraceMs = 5000)
         title,
       }),
     deleteBoard: () => Promise.resolve(undefined),
+    listMembers: () => Promise.resolve([]),
+    updateMemberRole: () => Promise.reject(new Error("unused")),
+    removeMember: () => Promise.resolve(undefined),
+    listShareLinks: () => Promise.resolve([]),
+    createShareLink: () => Promise.reject(new Error("unused")),
+    revokeShareLink: () => Promise.resolve(undefined),
+    redeemShareLink: () => Promise.reject(new Error("unused")),
     createWsTicket: () => Promise.reject(new Error("unused")),
     ...apiOverrides,
   };

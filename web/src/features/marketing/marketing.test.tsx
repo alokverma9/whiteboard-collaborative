@@ -87,6 +87,13 @@ function makeMockApi(overrides: Partial<ApiClient> = {}): ApiClient {
     createBoard: () => Promise.reject(new Error("unused")),
     renameBoard: () => Promise.reject(new Error("unused")),
     deleteBoard: () => Promise.reject(new Error("unused")),
+    listMembers: () => Promise.reject(new Error("unused")),
+    updateMemberRole: () => Promise.reject(new Error("unused")),
+    removeMember: () => Promise.reject(new Error("unused")),
+    listShareLinks: () => Promise.reject(new Error("unused")),
+    createShareLink: () => Promise.reject(new Error("unused")),
+    revokeShareLink: () => Promise.reject(new Error("unused")),
+    redeemShareLink: () => Promise.reject(new Error("unused")),
     createWsTicket: () => Promise.reject(new Error("unused")),
     ...overrides,
   };

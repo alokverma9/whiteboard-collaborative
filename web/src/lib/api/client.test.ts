@@ -190,4 +190,96 @@ describe("createApiClient", () => {
       "wss://api.inkroom.example/ws/boards/01930000-0000-7000-8000-000000000010?ticket=abc123",
     );
   });
+
+  it("handles members and share-link endpoints with zod validation", async () => {
+    const boardId = "01930000-0000-7000-8000-000000000010";
+    const userId = "01930000-0000-7000-8000-000000000002";
+    const linkId = "01930000-0000-7000-8000-000000000030";
+
+    const fetchImpl = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([{ userId, displayName: "Bob", avatarUrl: null, role: "editor" }]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ userId, displayName: "Bob", avatarUrl: null, role: "viewer" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: linkId,
+            token: "tok123",
+            url: "https://app.inkroom.example/s/tok123",
+          }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify([
+            {
+              id: linkId,
+              boardId,
+              role: "viewer",
+              expiresAt: null,
+              maxUses: 2,
+              uses: 0,
+              createdBy: "01930000-0000-7000-8000-000000000001",
+              createdAt: "2026-12-08T10:00:00Z",
+              revokedAt: null,
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            id: boardId,
+            title: "Shared Board",
+            visibility: "private",
+            ownerId: "01930000-0000-7000-8000-000000000001",
+            workspaceId: null,
+            myRole: "viewer",
+            objectCount: 0,
+            updatedAt: "2026-12-08T10:00:00Z",
+            createdAt: "2026-12-08T09:00:00Z",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+    const client = createApiClient({
+      baseUrl: "https://api.inkroom.example",
+      getToken: () => Promise.resolve("jwt-token"),
+      fetchImpl,
+    });
+
+    const members = await client.listMembers(boardId);
+    expect(members[0]?.role).toBe("editor");
+
+    const updated = await client.updateMemberRole(boardId, userId, "viewer");
+    expect(updated.role).toBe("viewer");
+
+    await client.removeMember(boardId, userId);
+
+    const createdLink = await client.createShareLink(boardId, { role: "viewer", maxUses: 2 });
+    expect(createdLink.token).toBe("tok123");
+
+    const links = await client.listShareLinks(boardId);
+    expect(links[0]?.maxUses).toBe(2);
+
+    await client.revokeShareLink(boardId, linkId);
+
+    const redeemed = await client.redeemShareLink("tok123");
+    expect(redeemed.myRole).toBe("viewer");
+  });
 });

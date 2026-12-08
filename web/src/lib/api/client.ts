@@ -1,16 +1,25 @@
 import type { z } from "zod";
 import {
+  BoardMemberListSchema,
+  BoardMemberSchema,
   BoardSchema,
+  CreateShareLinkResponseSchema,
   ListBoardsResponseSchema,
   MeResponseSchema,
   PlansResponseSchema,
   ProblemDetailsSchema,
+  ShareLinkMetadataListSchema,
   WsTicketResponseSchema,
   type Board,
+  type BoardMember,
   type BoardScope,
+  type CollaboratorRole,
+  type CreateShareLinkInput,
+  type CreateShareLinkResponse,
   type ListBoardsResponse,
   type MeResponse,
   type PlansResponse,
+  type ShareLinkMetadata,
   type WsTicketResponse,
 } from "./types";
 
@@ -111,6 +120,20 @@ export interface ApiClient {
   createBoard: (title: string) => Promise<Board>;
   renameBoard: (boardId: string, title: string) => Promise<Board>;
   deleteBoard: (boardId: string) => Promise<void>;
+  listMembers: (boardId: string, signal?: AbortSignal) => Promise<BoardMember[]>;
+  updateMemberRole: (
+    boardId: string,
+    userId: string,
+    role: CollaboratorRole,
+  ) => Promise<BoardMember>;
+  removeMember: (boardId: string, userId: string) => Promise<void>;
+  listShareLinks: (boardId: string, signal?: AbortSignal) => Promise<ShareLinkMetadata[]>;
+  createShareLink: (
+    boardId: string,
+    input: CreateShareLinkInput,
+  ) => Promise<CreateShareLinkResponse>;
+  revokeShareLink: (boardId: string, linkId: string) => Promise<void>;
+  redeemShareLink: (token: string, signal?: AbortSignal) => Promise<Board>;
   createWsTicket: (boardId: string, signal?: AbortSignal) => Promise<WsTicketResponse>;
 }
 
@@ -260,6 +283,65 @@ export function createApiClient({
         method: "DELETE",
       });
     },
+    listMembers: (boardId, signal) =>
+      requestJson(`/api/v1/boards/${encodeURIComponent(boardId)}/members`, BoardMemberListSchema, {
+        auth: true,
+        ...(signal !== undefined ? { signal } : {}),
+      }),
+    updateMemberRole: (boardId, userId, role) =>
+      requestJson(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/members/${encodeURIComponent(userId)}`,
+        BoardMemberSchema,
+        {
+          auth: true,
+          method: "PUT",
+          body: { role },
+        },
+      ),
+    removeMember: async (boardId, userId) => {
+      await requestRaw(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/members/${encodeURIComponent(userId)}`,
+        {
+          auth: true,
+          method: "DELETE",
+        },
+      );
+    },
+    listShareLinks: (boardId, signal) =>
+      requestJson(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/share-links`,
+        ShareLinkMetadataListSchema,
+        {
+          auth: true,
+          ...(signal !== undefined ? { signal } : {}),
+        },
+      ),
+    createShareLink: (boardId, input) =>
+      requestJson(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/share-links`,
+        CreateShareLinkResponseSchema,
+        {
+          auth: true,
+          method: "POST",
+          body: input,
+        },
+      ),
+    revokeShareLink: async (boardId, linkId) => {
+      await requestRaw(
+        `/api/v1/boards/${encodeURIComponent(boardId)}/share-links/${encodeURIComponent(linkId)}`,
+        {
+          auth: true,
+          method: "DELETE",
+        },
+      );
+    },
+    redeemShareLink: (token, signal) =>
+      requestJson("/api/v1/share-links/redeem", BoardSchema, {
+        auth: true,
+        method: "POST",
+        body: { token },
+        ...(signal !== undefined ? { signal } : {}),
+      }),
     createWsTicket: async (boardId, signal) => {
       const ticket = await requestJson(
         `/api/v1/boards/${encodeURIComponent(boardId)}/ws-ticket`,

@@ -78,3 +78,44 @@ export const WsTicketResponseSchema = z.object({
   wsUrl: z.string().min(1),
 });
 export type WsTicketResponse = z.infer<typeof WsTicketResponseSchema>;
+
+export const CollaboratorRoleSchema = z.enum(["editor", "viewer"]);
+export type CollaboratorRole = z.infer<typeof CollaboratorRoleSchema>;
+
+export const BoardMemberSchema = z.object({
+  userId: z.uuid(),
+  displayName: z.string(),
+  avatarUrl: z.string().nullable(),
+  role: RoleSchema,
+});
+export type BoardMember = z.infer<typeof BoardMemberSchema>;
+
+export const BoardMemberListSchema = z.array(BoardMemberSchema);
+
+export const ShareLinkMetadataSchema = z.object({
+  id: z.uuid(),
+  boardId: z.uuid(),
+  role: CollaboratorRoleSchema,
+  expiresAt: z.string().nullable(),
+  maxUses: z.number().int().nullable(),
+  uses: z.number().int().nonnegative(),
+  createdBy: z.uuid(),
+  createdAt: z.string(),
+  revokedAt: z.string().nullable(),
+});
+export type ShareLinkMetadata = z.infer<typeof ShareLinkMetadataSchema>;
+
+export const ShareLinkMetadataListSchema = z.array(ShareLinkMetadataSchema);
+
+export const CreateShareLinkResponseSchema = z.object({
+  id: z.uuid(),
+  token: z.string().min(1),
+  url: z.string().min(1),
+});
+export type CreateShareLinkResponse = z.infer<typeof CreateShareLinkResponseSchema>;
+
+export interface CreateShareLinkInput {
+  readonly role: CollaboratorRole;
+  readonly expiresInSeconds?: number;
+  readonly maxUses?: number;
+}

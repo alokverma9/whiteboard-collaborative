@@ -8,6 +8,7 @@ import { BoardEditorPage } from "../features/editor/board-editor-page";
 import { LandingPage } from "../features/marketing/landing-page";
 import { PricingPage } from "../features/marketing/pricing-page";
 import { PrivacyPage } from "../features/marketing/privacy-page";
+import { ShareRedeemPage } from "../features/sharing/share-redeem-page";
 import { ApiProvider } from "../lib/api/api-provider";
 import type { ApiClient } from "../lib/api/client";
 import type { AuthSession } from "../lib/auth/auth-context";
@@ -30,6 +31,7 @@ export function AppRoutes() {
         <Route element={<ProtectedRoute />}>
           <Route path="/boards" element={<BoardsDashboard />} />
           <Route path="/b/:id" element={<BoardEditorPage />} />
+          <Route path="/s/:token" element={<ShareRedeemPage />} />
         </Route>
         <Route path="*" element={<NotFoundPage />} />
       </Route>

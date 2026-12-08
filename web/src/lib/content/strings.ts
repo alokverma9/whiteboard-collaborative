@@ -206,6 +206,8 @@ export const ERROR_CONTENT = {
   rateLimited: "Too many requests. Wait a moment and try again.",
   removedFromBoard:
     "You no longer have access to this board. Your local copy stays on this device until you close it.",
+  collaboratorLimitReached:
+    "This board has reached its collaborator limit. Upgrade to invite more.",
   serverRestarting: "Reconnecting… the server is restarting.",
   objectLimitReached:
     "This board has reached its object limit. Delete some objects or upgrade to keep drawing.",
@@ -317,6 +319,66 @@ export const EDITOR_CONTENT = {
         ],
       },
     ],
+  },
+} as const;
+
+export const SHARE_CONTENT = {
+  button: "Share",
+  dialogTitle: (title: string) => `Share "${title}"`,
+  dialogDescription: "Manage people and invite links for this board.",
+  peopleHeading: "People with access",
+  loadingPeople: "Loading people with access",
+  youTag: "You",
+  roleLabel: (name: string) => `Role for ${name}`,
+  roleOptions: {
+    editor: "Can edit",
+    viewer: "Can view",
+  },
+  roleUpdatedToast: (name: string, roleLabel: string) => `${name} is now ${roleLabel}.`,
+  removeMemberButton: (name: string) => `Remove ${name}`,
+  removeConfirmTitle: (name: string) => `Remove ${name}?`,
+  removeConfirmDescription:
+    "They will immediately lose access to this board and any open session will close.",
+  removeConfirmSubmit: "Remove member",
+  memberRemovedToast: (name: string) => `Removed ${name} from this board.`,
+  shareLinkHeading: "Share link",
+  shareLinkNote: "Anyone with this link can join with the role you choose.",
+  linkRoleLabel: "Link access",
+  expiryLabel: "Expiry",
+  expiryOptions: {
+    never: "Never",
+    oneDay: "1 day",
+    sevenDays: "7 days",
+    thirtyDays: "30 days",
+  },
+  maxUsesLabel: "Max uses",
+  maxUsesPlaceholder: "Unlimited",
+  maxUsesValidation: "Enter a whole number between 1 and 10,000.",
+  createLinkButton: "Create link",
+  creatingLinkButton: "Creating link…",
+  onceWarning: "This link is shown once. Copy it now.",
+  createdLinkLabel: "Share link URL",
+  copyLinkButton: "Copy link",
+  copiedButton: "Copied",
+  linkCopiedToast: "Share link copied to clipboard.",
+  existingLinksHeading: "Active and past links",
+  loadingLinks: "Loading share links",
+  noLinks: "No share links created yet.",
+  usesSummary: (uses: number, maxUses: number | null) =>
+    maxUses === null ? `${String(uses)} uses` : `${String(uses)} / ${String(maxUses)} uses`,
+  statusActive: "Active",
+  statusExpired: "Expired",
+  statusExhausted: "Max uses reached",
+  statusRevoked: "Revoked",
+  neverExpires: "No expiry",
+  revokeLinkButton: "Revoke",
+  linkRevokedToast: "Share link revoked.",
+  redeem: {
+    title: "Joining board…",
+    subtitle: "Checking your invite link.",
+    invalidTitle: "Invite link unavailable",
+    limitTitle: "Board collaborator limit reached",
+    goToBoards: "Go to your boards",
   },
 } as const;
 

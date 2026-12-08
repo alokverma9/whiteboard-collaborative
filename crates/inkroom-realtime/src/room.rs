@@ -22,7 +22,10 @@ use yrs::{Doc, Options, ReadTxn, Transact, updates::encoder::Encode};
 
 use crate::{
     metrics,
-    persistence::{LoadedRoomState, PersistenceError, RoomPersistence, build_doc_from_loaded},
+    persistence::{
+        LoadedRoomState, PersistenceError, RoomPersistence, build_doc_from_loaded,
+        count_doc_objects, merge_v1_updates_to_v2,
+    },
     protocol::{
         ControlCode, ControlMessage, DEFAULT_MAX_FRAME_BYTES, Frame, FrameType,
         MAX_PRESENCE_CURSORS, MAX_PRESENCE_JOINS, MAX_PRESENCE_LEAVES, PresenceBatch,
@@ -483,6 +486,15 @@ struct PeerEntry {
     cursor: Option<(f32, f32, u8)>,
 }
 
+enum PersistJobOutcome {
+    Flush {
+        batch: Vec<Bytes>,
+        batch_bytes: usize,
+        elapsed: Duration,
+        result: Result<(i64, usize), PersistenceError>,
+    },
+}
+
 struct RoomActor {
     board_id: BoardId,
     instance_id: u64,
@@ -498,6 +510,12 @@ struct RoomActor {
     tail_bytes: usize,
     object_count: usize,
     estimated_doc_bytes: usize,
+    pending_updates: Vec<Bytes>,
+    pending_bytes: usize,
+    flush_deadline: Option<tokio::time::Instant>,
+    persist_retry_attempts: u32,
+    persist_retry_until: Option<tokio::time::Instant>,
+    in_flight_persist: Option<tokio::task::JoinHandle<PersistJobOutcome>>,
     created_at: Instant,
     first_join_recorded: bool,
     connections: HashMap<u32, PeerEntry>,
@@ -538,6 +556,12 @@ impl RoomActor {
             tail_bytes: 0,
             object_count: 0,
             estimated_doc_bytes: 0,
+            pending_updates: Vec::new(),
+            pending_bytes: 0,
+            flush_deadline: None,
+            persist_retry_attempts: 0,
+            persist_retry_until: None,
+            in_flight_persist: None,
             created_at: Instant::now(),
             first_join_recorded: false,
             connections: HashMap::new(),
@@ -613,6 +637,12 @@ impl RoomActor {
             let idle_deadline = self
                 .idle_since
                 .map(|since| since + self.config.idle_timeout);
+            let flush_deadline =
+                if self.in_flight_persist.is_none() && !self.pending_updates.is_empty() {
+                    self.flush_deadline
+                } else {
+                    None
+                };
             let has_presence_work = !self.connections.is_empty()
                 && (self.presence_dirty
                     || !self.pending_joins.is_empty()
@@ -628,6 +658,17 @@ impl RoomActor {
                     if self.handle_command(cmd) {
                         break;
                     }
+                }
+
+                join_res = join_handle_opt(&mut self.in_flight_persist), if self.in_flight_persist.is_some() => {
+                    self.in_flight_persist = None;
+                    if self.handle_persist_outcome(join_res) {
+                        break;
+                    }
+                }
+
+                () = sleep_until_opt(flush_deadline), if flush_deadline.is_some() => {
+                    self.start_flush();
                 }
 
                 _ = presence_interval.tick(), if has_presence_work => {
@@ -890,11 +931,20 @@ impl RoomActor {
             );
             return;
         }
+        if self.is_persistence_buffer_full() {
+            self.send_control_to_peer(
+                conn_id,
+                ControlCode::ReadOnly,
+                "Persistence buffer is full; board is temporarily read-only.",
+            );
+            return;
+        }
 
         if !self.apply_update(update) {
             self.record_peer_strike(conn_id);
             return;
         }
+        self.enqueue_persist_update(Bytes::copy_from_slice(update_payload));
         let fanout = encode_raw_yjs_frame(FrameType::Update, update_payload);
         self.fanout_reliable_except(conn_id, &fanout, FrameType::Update);
     }
@@ -915,6 +965,14 @@ impl RoomActor {
             );
             return;
         }
+        if self.is_persistence_buffer_full() {
+            self.send_control_to_peer(
+                conn_id,
+                ControlCode::ReadOnly,
+                "Persistence buffer is full; board is temporarily read-only.",
+            );
+            return;
+        }
         let Ok(update) = decode_yjs_update(update_payload) else {
             self.record_peer_strike(conn_id);
             return;
@@ -923,6 +981,7 @@ impl RoomActor {
             self.record_peer_strike(conn_id);
             return;
         }
+        self.enqueue_persist_update(raw.slice(1..));
         self.fanout_reliable_except(conn_id, raw, FrameType::Update);
     }
 
@@ -968,7 +1027,159 @@ impl RoomActor {
             tracing::debug!(board_id = %self.board_id, error = %err, "failed to apply yjs update");
             return false;
         }
+        self.object_count = count_doc_objects(&self.doc);
         true
+    }
+
+    fn is_persistence_buffer_full(&self) -> bool {
+        self.persistence.is_some() && self.pending_bytes >= self.config.max_pending_persist_bytes
+    }
+
+    fn enqueue_persist_update(&mut self, update_v1: Bytes) {
+        if self.persistence.is_none() {
+            return;
+        }
+        self.estimated_doc_bytes = self.estimated_doc_bytes.saturating_add(update_v1.len());
+        self.pending_bytes = self.pending_bytes.saturating_add(update_v1.len());
+        self.pending_updates.push(update_v1);
+
+        let now = tokio::time::Instant::now();
+        let backoff_active = self.persist_retry_until.is_some_and(|until| until > now);
+        if self.in_flight_persist.is_none()
+            && !backoff_active
+            && self.pending_bytes >= self.config.flush_threshold_bytes
+        {
+            self.start_flush();
+        } else if self.flush_deadline.is_none() {
+            self.flush_deadline = Some(now + self.config.flush_interval);
+        }
+    }
+
+    fn start_flush(&mut self) {
+        let Some(persistence) = self.persistence.clone() else {
+            return;
+        };
+        if self.in_flight_persist.is_some() || self.pending_updates.is_empty() {
+            return;
+        }
+
+        let now = tokio::time::Instant::now();
+        if let Some(until) = self.persist_retry_until
+            && until > now
+        {
+            self.flush_deadline = Some(until);
+            return;
+        }
+
+        let batch = std::mem::take(&mut self.pending_updates);
+        let batch_bytes = std::mem::take(&mut self.pending_bytes);
+        self.flush_deadline = None;
+
+        let board_id = self.board_id;
+        let object_count = i32::try_from(self.object_count).unwrap_or(i32::MAX);
+
+        self.in_flight_persist = Some(tokio::spawn(async move {
+            let started = Instant::now();
+            let batch_for_merge = batch.clone();
+            let merged_res =
+                tokio::task::spawn_blocking(move || merge_v1_updates_to_v2(&batch_for_merge)).await;
+            let result = match merged_res {
+                Ok(Ok(merged_v2)) => {
+                    let v2_len = merged_v2.len();
+                    persistence
+                        .append_updates(board_id, merged_v2, object_count)
+                        .await
+                        .map(|row_id| (row_id, v2_len))
+                }
+                Ok(Err(codec_err)) => Err(PersistenceError::Backend(format!(
+                    "failed to merge v1 updates: {codec_err}"
+                ))),
+                Err(join_err) => Err(PersistenceError::Backend(format!(
+                    "merge task panicked: {join_err}"
+                ))),
+            };
+            PersistJobOutcome::Flush {
+                batch,
+                batch_bytes,
+                elapsed: started.elapsed(),
+                result,
+            }
+        }));
+    }
+
+    /// Returns `true` if the room actor should exit (e.g. board deleted).
+    fn handle_persist_outcome(
+        &mut self,
+        join_res: Result<PersistJobOutcome, tokio::task::JoinError>,
+    ) -> bool {
+        let Ok(outcome) = join_res else {
+            tracing::error!(board_id = %self.board_id, "persistence background task panicked");
+            metrics::record_persist_error();
+            return false;
+        };
+
+        match outcome {
+            PersistJobOutcome::Flush {
+                mut batch,
+                batch_bytes,
+                elapsed,
+                result,
+            } => match result {
+                Ok((row_id, v2_len)) => {
+                    metrics::record_persist_flush(elapsed);
+                    self.persist_retry_attempts = 0;
+                    self.persist_retry_until = None;
+                    self.highest_persisted_update_id = self.highest_persisted_update_id.max(row_id);
+                    self.tail_rows = self.tail_rows.saturating_add(1);
+                    self.tail_bytes = self.tail_bytes.saturating_add(v2_len);
+
+                    if self.pending_bytes >= self.config.flush_threshold_bytes {
+                        self.start_flush();
+                    } else if !self.pending_updates.is_empty() {
+                        self.flush_deadline =
+                            Some(tokio::time::Instant::now() + self.config.flush_interval);
+                    }
+                    false
+                }
+                Err(PersistenceError::BoardNotFound) => {
+                    tracing::info!(board_id = %self.board_id, "board deleted during flush; closing room");
+                    let all: Vec<u32> = self.connections.keys().copied().collect();
+                    for conn_id in all {
+                        self.remove_peer(conn_id, Some(CloseReason::BoardNotFoundOrDeleted));
+                    }
+                    true
+                }
+                Err(PersistenceError::Backend(err)) => {
+                    metrics::record_persist_error();
+                    self.persist_retry_attempts = self.persist_retry_attempts.saturating_add(1);
+                    let shift = self.persist_retry_attempts.saturating_sub(1).min(10);
+                    let multiplier = 1_u32 << shift;
+                    let backoff = self
+                        .config
+                        .persist_retry_base
+                        .saturating_mul(multiplier)
+                        .min(self.config.persist_retry_max);
+                    let retry_at = tokio::time::Instant::now() + backoff;
+                    self.persist_retry_until = Some(retry_at);
+                    self.flush_deadline = Some(retry_at);
+
+                    tracing::warn!(
+                        board_id = %self.board_id,
+                        attempt = self.persist_retry_attempts,
+                        backoff_ms = backoff.as_millis(),
+                        error = %err,
+                        "write-behind flush failed; retrying with backoff"
+                    );
+
+                    // Prepend failed batch back so no updates are dropped and cap calculation stays exact.
+                    let newer = std::mem::take(&mut self.pending_updates);
+                    batch.extend(newer);
+                    self.pending_updates = batch;
+                    self.pending_bytes = self.pending_bytes.saturating_add(batch_bytes);
+                    false
+                }
+            },
+        }
     }
 
     fn record_peer_strike(&mut self, conn_id: u32) {
@@ -1104,6 +1315,15 @@ impl RoomActor {
             }
             self.remove_peer(conn_id, Some(reason));
         }
+    }
+}
+
+async fn join_handle_opt<T>(
+    handle: &mut Option<tokio::task::JoinHandle<T>>,
+) -> Result<T, tokio::task::JoinError> {
+    match handle.as_mut() {
+        Some(h) => h.await,
+        None => std::future::pending().await,
     }
 }
 

@@ -688,3 +688,269 @@ async fn room_loads_snapshot_and_tail_on_first_join() {
     let objects = txn.get_map("objects").unwrap();
     assert_eq!(objects.len(&txn), 2);
 }
+
+struct RecordingPersistence {
+    boards: std::sync::Mutex<
+        std::collections::HashMap<BoardId, inkroom_realtime::persistence::LoadedRoomState>,
+    >,
+    appended: std::sync::Mutex<Vec<(BoardId, Bytes, i32)>>,
+    fail_appends: std::sync::atomic::AtomicBool,
+    next_id: std::sync::atomic::AtomicI64,
+    append_notify: tokio::sync::Notify,
+}
+
+impl RecordingPersistence {
+    fn new(board_id: BoardId) -> Self {
+        let mut boards = std::collections::HashMap::new();
+        boards.insert(
+            board_id,
+            inkroom_realtime::persistence::LoadedRoomState {
+                snapshot: None,
+                snapshot_update_id: 0,
+                tail_updates: Vec::new(),
+                plan_limits: inkroom_core::plans::PlanTier::Free.limits(),
+            },
+        );
+        Self {
+            boards: std::sync::Mutex::new(boards),
+            appended: std::sync::Mutex::new(Vec::new()),
+            fail_appends: std::sync::atomic::AtomicBool::new(false),
+            next_id: std::sync::atomic::AtomicI64::new(1),
+            append_notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl inkroom_realtime::persistence::RoomPersistence for RecordingPersistence {
+    fn load_room(
+        &self,
+        board_id: BoardId,
+    ) -> inkroom_realtime::persistence::PersistFuture<
+        '_,
+        inkroom_realtime::persistence::LoadedRoomState,
+    > {
+        Box::pin(async move {
+            self.boards
+                .lock()
+                .unwrap()
+                .get(&board_id)
+                .cloned()
+                .ok_or(inkroom_realtime::persistence::PersistenceError::BoardNotFound)
+        })
+    }
+
+    fn append_updates(
+        &self,
+        board_id: BoardId,
+        merged_v2: Bytes,
+        object_count: i32,
+    ) -> inkroom_realtime::persistence::PersistFuture<'_, i64> {
+        Box::pin(async move {
+            if self.fail_appends.load(std::sync::atomic::Ordering::SeqCst) {
+                self.append_notify.notify_waiters();
+                return Err(inkroom_realtime::persistence::PersistenceError::Backend(
+                    "db unavailable".to_owned(),
+                ));
+            }
+            let id = self
+                .next_id
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.appended
+                .lock()
+                .unwrap()
+                .push((board_id, merged_v2, object_count));
+            self.append_notify.notify_waiters();
+            Ok(id)
+        })
+    }
+
+    fn save_snapshot_and_compact(
+        &self,
+        _board_id: BoardId,
+        _snapshot_v2: Bytes,
+        _through_update_id: i64,
+        _object_count: i32,
+        _size_bytes: i64,
+    ) -> inkroom_realtime::persistence::PersistFuture<'_, ()> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+fn make_object_insert_v1(key: &str) -> Bytes {
+    use yrs::{Doc, Map, Transact, WriteTxn};
+    let doc = Doc::new();
+    let mut txn = doc.transact_mut();
+    let objects = txn.get_or_insert_map("objects");
+    objects.insert(&mut txn, key, "rect");
+    Bytes::from(txn.encode_update_v1())
+}
+
+#[tokio::test]
+async fn write_behind_merges_flushes_on_interval_and_threshold() {
+    use yrs::{Doc, Map, ReadTxn, Transact, Update, updates::decoder::Decode};
+
+    let board_id = BoardId::new_v7();
+    let persistence = Arc::new(RecordingPersistence::new(board_id));
+    let cfg = RoomConfig {
+        flush_interval: Duration::from_millis(80),
+        flush_threshold_bytes: 1024,
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::with_persistence(cfg.clone(), Arc::clone(&persistence) as _);
+
+    let sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Writer".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Send 3 small updates within the flush interval -> merged into 1 V2 row.
+    for i in 0..3 {
+        let update = make_object_insert_v1(&format!("k{i}"));
+        let frame = Frame::Update(update);
+        let raw = frame.encode(cfg.max_frame_bytes).unwrap();
+        sub.room
+            .send(inkroom_realtime::room::RoomCommand::InboundFrame {
+                conn_id: sub.conn_id,
+                frame,
+                raw,
+            })
+            .await
+            .unwrap();
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !persistence.appended.lock().unwrap().is_empty() {
+                break;
+            }
+            persistence.append_notify.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let rows = persistence.appended.lock().unwrap().clone();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].2, 3);
+
+    // Verify stored V2 payload decodes cleanly and reconstructs all 3 objects.
+    let verify_doc = Doc::new();
+    let decoded = Update::decode_v2(&rows[0].1).unwrap();
+    verify_doc.transact_mut().apply_update(decoded).unwrap();
+    let txn = verify_doc.transact();
+    assert_eq!(txn.get_map("objects").unwrap().len(&txn), 3);
+}
+
+#[tokio::test]
+async fn write_behind_retries_with_backoff_and_caps_buffer_with_read_only() {
+    let board_id = BoardId::new_v7();
+    let persistence = Arc::new(RecordingPersistence::new(board_id));
+    persistence
+        .fail_appends
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let u1 = make_object_insert_v1("obj_1");
+    let u2 = make_object_insert_v1("obj_2");
+
+    let cfg = RoomConfig {
+        flush_interval: Duration::from_millis(20),
+        flush_threshold_bytes: 10,
+        max_pending_persist_bytes: u1.len(),
+        persist_retry_base: Duration::from_millis(30),
+        persist_retry_max: Duration::from_millis(120),
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::with_persistence(cfg.clone(), Arc::clone(&persistence) as _);
+
+    let mut sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Writer".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let _ = sub.reliable_rx.recv().await.unwrap(); // initial SYNC_STEP1
+
+    // First update triggers immediate flush (which fails -> stays buffered at cap).
+    let f1 = Frame::Update(u1.clone());
+    let raw1 = f1.encode(cfg.max_frame_bytes).unwrap();
+    sub.room
+        .send(inkroom_realtime::room::RoomCommand::InboundFrame {
+            conn_id: sub.conn_id,
+            frame: f1,
+            raw: raw1,
+        })
+        .await
+        .unwrap();
+    persistence.append_notify.notified().await;
+
+    // Second update while buffer is at cap is rejected with CONTROL read_only.
+    let f2 = Frame::Update(u2.clone());
+    let raw2 = f2.encode(cfg.max_frame_bytes).unwrap();
+    sub.room
+        .send(inkroom_realtime::room::RoomCommand::InboundFrame {
+            conn_id: sub.conn_id,
+            frame: f2,
+            raw: raw2,
+        })
+        .await
+        .unwrap();
+
+    let ctrl_bytes = sub.reliable_rx.recv().await.unwrap();
+    let Frame::Control(ctrl) = Frame::decode(&ctrl_bytes, cfg.max_frame_bytes).unwrap() else {
+        panic!("expected CONTROL read_only when buffer is full");
+    };
+    assert_eq!(ctrl.code, inkroom_realtime::protocol::ControlCode::ReadOnly);
+
+    // Recover DB -> backoff retry succeeds and persists u1.
+    persistence
+        .fail_appends
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if !persistence.appended.lock().unwrap().is_empty() {
+                break;
+            }
+            persistence.append_notify.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(persistence.appended.lock().unwrap().len(), 1);
+    assert_eq!(persistence.appended.lock().unwrap()[0].2, 1);
+
+    // Now writes work again.
+    let f2_retry = Frame::Update(u2);
+    let raw2_retry = f2_retry.encode(cfg.max_frame_bytes).unwrap();
+    sub.room
+        .send(inkroom_realtime::room::RoomCommand::InboundFrame {
+            conn_id: sub.conn_id,
+            frame: f2_retry,
+            raw: raw2_retry,
+        })
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if persistence.appended.lock().unwrap().len() >= 2 {
+                break;
+            }
+            persistence.append_notify.notified().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(persistence.appended.lock().unwrap()[1].2, 2);
+}

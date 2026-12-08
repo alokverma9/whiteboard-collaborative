@@ -1,0 +1,1132 @@
+import * as Y from "yjs";
+import {
+  LOCAL_ORIGIN,
+  computeZOrderUpdates,
+  createBoardDoc,
+  createObject,
+  deleteObjects,
+  generateNKeysBetween,
+  getHighestZ,
+  getObjectsMap,
+  readAllObjects,
+  updateObject,
+  type BoardObject,
+  type BoardObjectPatch,
+  type CreateBoardObjectInput,
+  type ZOrderDirection,
+} from "../../lib/crdt";
+import {
+  BoardSpatialIndex,
+  ZOOM_STEP,
+  applyResizeToRect,
+  boxesIntersect,
+  clampZoom,
+  getObjectBBox,
+  getSelectionRect,
+  hitTestResizeHandle,
+  normalizeRect,
+  packStrokePoints,
+  panByScreenDelta,
+  rectToBBox,
+  screenToWorld,
+  zoomAtPoint,
+  type Point,
+  type Rect,
+  type ResizeHandleId,
+} from "../../lib/geometry";
+import { BoardRenderer, type EphemeralDraft, type RenderSceneState } from "../../lib/render";
+import { useEditorStore } from "./editor-store";
+import { findTopObjectAtPoint } from "./hit-testing";
+
+const DUPLICATE_OFFSET = 24;
+const DEFAULT_TEXT_WIDTH = 220;
+const DEFAULT_TEXT_HEIGHT = 36;
+const DEFAULT_STICKY_WIDTH = 180;
+const DEFAULT_STICKY_HEIGHT = 160;
+const MIN_DRAG_PX = 4;
+
+type ActiveGesture =
+  | {
+      readonly kind: "pan";
+      readonly pointerId: number;
+      lastScreen: Point;
+    }
+  | {
+      readonly kind: "pen";
+      readonly pointerId: number;
+      readonly points: Point[];
+    }
+  | {
+      readonly kind: "shape";
+      readonly pointerId: number;
+      readonly tool: "rect" | "ellipse" | "line" | "arrow";
+      readonly startWorld: Point;
+      currentWorld: Point;
+      shiftKey: boolean;
+    }
+  | {
+      readonly kind: "move";
+      readonly pointerId: number;
+      readonly startWorld: Point;
+      readonly initialBoxes: Map<string, Rect>;
+      moved: boolean;
+    }
+  | {
+      readonly kind: "resize";
+      readonly pointerId: number;
+      readonly handle: ResizeHandleId;
+      readonly startWorld: Point;
+      readonly initialSelectionRect: Rect;
+      readonly initialBoxes: Map<string, Rect>;
+      resized: boolean;
+    }
+  | {
+      readonly kind: "marquee";
+      readonly pointerId: number;
+      readonly startWorld: Point;
+      readonly additive: boolean;
+      currentWorld: Point;
+    };
+
+function constrainShapePoint(start: Point, current: Point, shiftKey: boolean): Point {
+  if (!shiftKey) {
+    return current;
+  }
+  const dx = current.x - start.x;
+  const dy = current.y - start.y;
+  const size = Math.max(Math.abs(dx), Math.abs(dy));
+  return {
+    x: start.x + Math.sign(dx || 1) * size,
+    y: start.y + Math.sign(dy || 1) * size,
+  };
+}
+
+function snapLineAngle(start: Point, current: Point, shiftKey: boolean): Point {
+  if (!shiftKey) {
+    return current;
+  }
+  const dx = current.x - start.x;
+  const dy = current.y - start.y;
+  const len = Math.hypot(dx, dy);
+  if (len === 0) {
+    return current;
+  }
+  const angle = Math.atan2(dy, dx);
+  const snapped = Math.round(angle / (Math.PI / 4)) * (Math.PI / 4);
+  return {
+    x: start.x + Math.cos(snapped) * len,
+    y: start.y + Math.sin(snapped) * len,
+  };
+}
+
+function buildCloneInput(obj: BoardObject, z: string, createdBy: string): CreateBoardObjectInput {
+  const base = {
+    x: obj.x + DUPLICATE_OFFSET,
+    y: obj.y + DUPLICATE_OFFSET,
+    w: obj.w,
+    h: obj.h,
+    rotation: obj.rotation,
+    z,
+    createdBy,
+  };
+
+  switch (obj.type) {
+    case "stroke":
+      return {
+        ...base,
+        type: "stroke",
+        points: obj.points,
+        color: obj.color,
+        width: obj.width,
+      };
+    case "rect":
+      return {
+        ...base,
+        type: "rect",
+        fill: obj.fill,
+        stroke: obj.stroke,
+        strokeWidth: obj.strokeWidth,
+      };
+    case "ellipse":
+      return {
+        ...base,
+        type: "ellipse",
+        fill: obj.fill,
+        stroke: obj.stroke,
+        strokeWidth: obj.strokeWidth,
+      };
+    case "line":
+      return {
+        ...base,
+        type: "line",
+        fill: obj.fill,
+        stroke: obj.stroke,
+        strokeWidth: obj.strokeWidth,
+        x1: obj.x1,
+        y1: obj.y1,
+        x2: obj.x2,
+        y2: obj.y2,
+      };
+    case "arrow":
+      return {
+        ...base,
+        type: "arrow",
+        fill: obj.fill,
+        stroke: obj.stroke,
+        strokeWidth: obj.strokeWidth,
+        x1: obj.x1,
+        y1: obj.y1,
+        x2: obj.x2,
+        y2: obj.y2,
+      };
+    case "text":
+      return {
+        ...base,
+        type: "text",
+        text: obj.text,
+        fontSize: obj.fontSize,
+        color: obj.color,
+      };
+    case "sticky":
+      return {
+        ...base,
+        type: "sticky",
+        text: obj.text,
+        color: obj.color,
+      };
+  }
+}
+
+/**
+ * Coordinates the local `Y.Doc`, `Y.UndoManager`, `BoardSpatialIndex`,
+ * `BoardRenderer`, and canvas pointer/wheel/touch interactions.
+ */
+export class BoardController {
+  readonly doc: Y.Doc;
+  readonly undoManager: Y.UndoManager;
+  readonly spatialIndex = new BoardSpatialIndex();
+
+  private readonly canvas: HTMLCanvasElement;
+  private readonly renderer: BoardRenderer;
+  private readonly authorId: string;
+  private readonly onObjectsChanged?: () => void;
+
+  private objects: readonly BoardObject[] = [];
+  private readonly transformOverrides = new Map<string, Rect>();
+  private readonly activePointers = new Map<number, Point>();
+  private gesture: ActiveGesture | null = null;
+  private draft: EphemeralDraft | null = null;
+  private marqueeRect: Rect | null = null;
+  private viewportWidth = 0;
+  private viewportHeight = 0;
+  private disposed = false;
+
+  private readonly handleDocUpdate = (): void => {
+    this.syncObjectsFromDoc();
+  };
+
+  private readonly handleUndoChange = (): void => {
+    useEditorStore
+      .getState()
+      .setHistoryFlags(this.undoManager.canUndo(), this.undoManager.canRedo());
+  };
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    options: { authorId: string; onObjectsChanged?: () => void },
+  ) {
+    this.canvas = canvas;
+    this.authorId = options.authorId;
+    if (options.onObjectsChanged !== undefined) {
+      this.onObjectsChanged = options.onObjectsChanged;
+    }
+
+    this.doc = createBoardDoc();
+    this.undoManager = new Y.UndoManager(getObjectsMap(this.doc), {
+      trackedOrigins: new Set([LOCAL_ORIGIN]),
+      captureTimeout: 400,
+    });
+
+    this.renderer = new BoardRenderer(canvas, () => this.getRenderSceneState());
+    this.doc.on("afterTransaction", this.handleDocUpdate);
+    this.undoManager.on("stack-item-added", this.handleUndoChange);
+    this.undoManager.on("stack-item-popped", this.handleUndoChange);
+    this.syncObjectsFromDoc();
+    this.renderer.start();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.doc.off("afterTransaction", this.handleDocUpdate);
+    this.undoManager.off("stack-item-added", this.handleUndoChange);
+    this.undoManager.off("stack-item-popped", this.handleUndoChange);
+    this.undoManager.destroy();
+    this.renderer.stop();
+    this.doc.destroy();
+  }
+
+  resize(widthCss: number, heightCss: number, dpr: number): void {
+    this.viewportWidth = widthCss;
+    this.viewportHeight = heightCss;
+    this.renderer.resize(widthCss, heightCss, dpr);
+  }
+
+  refreshTheme(): void {
+    this.renderer.refreshTheme();
+  }
+
+  markDirty(): void {
+    this.renderer.markDirty();
+  }
+
+  getObjects(): readonly BoardObject[] {
+    return this.objects;
+  }
+
+  getObjectById(id: string): BoardObject | null {
+    return this.objects.find((obj) => obj.id === id) ?? null;
+  }
+
+  undo(): boolean {
+    if (useEditorStore.getState().readOnly || !this.undoManager.canUndo()) {
+      return false;
+    }
+    this.undoManager.undo();
+    this.clearOrphanSelection();
+    return true;
+  }
+
+  redo(): boolean {
+    if (useEditorStore.getState().readOnly || !this.undoManager.canRedo()) {
+      return false;
+    }
+    this.undoManager.redo();
+    this.clearOrphanSelection();
+    return true;
+  }
+
+  deleteSelection(): number {
+    const state = useEditorStore.getState();
+    if (state.readOnly || state.selectedIds.size === 0) {
+      return 0;
+    }
+    this.undoManager.stopCapturing();
+    const ids = Array.from(state.selectedIds);
+    const removed = deleteObjects(this.doc, ids, LOCAL_ORIGIN);
+    if (removed > 0) {
+      state.clearSelection();
+      state.setEditingObjectId(null);
+    }
+    return removed;
+  }
+
+  duplicateSelection(): string[] {
+    const state = useEditorStore.getState();
+    if (state.readOnly || state.selectedIds.size === 0) {
+      return [];
+    }
+    const selected = this.objects.filter((obj) => state.selectedIds.has(obj.id));
+    if (selected.length === 0) {
+      return [];
+    }
+
+    const highest = getHighestZ(this.objects);
+    const zKeys = generateNKeysBetween(highest, null, selected.length);
+    const createdIds: string[] = [];
+
+    this.undoManager.stopCapturing();
+    this.doc.transact(() => {
+      selected.forEach((obj, idx) => {
+        const z = zKeys[idx];
+        if (z === undefined) return;
+        const newId = createObject(this.doc, buildCloneInput(obj, z, this.authorId), LOCAL_ORIGIN);
+        createdIds.push(newId);
+      });
+    }, LOCAL_ORIGIN);
+
+    state.setSelection(new Set(createdIds));
+    return createdIds;
+  }
+
+  reorderSelection(direction: ZOrderDirection): void {
+    const state = useEditorStore.getState();
+    if (state.readOnly || state.selectedIds.size === 0) {
+      return;
+    }
+    const updates = computeZOrderUpdates(this.objects, state.selectedIds, direction);
+    if (updates.size === 0) {
+      return;
+    }
+    this.undoManager.stopCapturing();
+    this.doc.transact(() => {
+      updates.forEach((z, id) => {
+        updateObject(this.doc, id, { z }, LOCAL_ORIGIN);
+      });
+    }, LOCAL_ORIGIN);
+  }
+
+  applyColorToSelection(color: string): void {
+    const state = useEditorStore.getState();
+    state.setStrokeColor(color);
+    if (state.readOnly || state.selectedIds.size === 0) {
+      return;
+    }
+    this.undoManager.stopCapturing();
+    this.doc.transact(() => {
+      for (const obj of this.objects) {
+        if (!state.selectedIds.has(obj.id)) continue;
+        if (obj.type === "stroke" || obj.type === "text") {
+          updateObject(this.doc, obj.id, { color }, LOCAL_ORIGIN);
+        } else if (obj.type !== "sticky") {
+          updateObject(this.doc, obj.id, { stroke: color }, LOCAL_ORIGIN);
+        }
+      }
+    }, LOCAL_ORIGIN);
+  }
+
+  applyFillToSelection(fill: string): void {
+    const state = useEditorStore.getState();
+    state.setFillColor(fill);
+    if (state.readOnly || state.selectedIds.size === 0) {
+      return;
+    }
+    this.undoManager.stopCapturing();
+    this.doc.transact(() => {
+      for (const obj of this.objects) {
+        if (!state.selectedIds.has(obj.id)) continue;
+        if (obj.type === "rect" || obj.type === "ellipse") {
+          updateObject(this.doc, obj.id, { fill }, LOCAL_ORIGIN);
+        }
+      }
+    }, LOCAL_ORIGIN);
+  }
+
+  applyStickyColorToSelection(color: string): void {
+    const state = useEditorStore.getState();
+    state.setStickyColor(color);
+    if (state.readOnly || state.selectedIds.size === 0) {
+      return;
+    }
+    this.undoManager.stopCapturing();
+    this.doc.transact(() => {
+      for (const obj of this.objects) {
+        if (!state.selectedIds.has(obj.id)) continue;
+        if (obj.type === "sticky") {
+          updateObject(this.doc, obj.id, { color }, LOCAL_ORIGIN);
+        }
+      }
+    }, LOCAL_ORIGIN);
+  }
+
+  applyStrokeWidthToSelection(width: number): void {
+    const state = useEditorStore.getState();
+    state.setStrokeWidth(width);
+    if (state.readOnly || state.selectedIds.size === 0) {
+      return;
+    }
+    this.undoManager.stopCapturing();
+    this.doc.transact(() => {
+      for (const obj of this.objects) {
+        if (!state.selectedIds.has(obj.id)) continue;
+        if (obj.type === "stroke") {
+          updateObject(this.doc, obj.id, { width }, LOCAL_ORIGIN);
+        } else if (
+          obj.type === "rect" ||
+          obj.type === "ellipse" ||
+          obj.type === "line" ||
+          obj.type === "arrow"
+        ) {
+          updateObject(this.doc, obj.id, { strokeWidth: width }, LOCAL_ORIGIN);
+        }
+      }
+    }, LOCAL_ORIGIN);
+  }
+
+  applyFontSizeToSelection(fontSize: number): void {
+    const state = useEditorStore.getState();
+    state.setFontSize(fontSize);
+    if (state.readOnly || state.selectedIds.size === 0) {
+      return;
+    }
+    this.undoManager.stopCapturing();
+    this.doc.transact(() => {
+      for (const obj of this.objects) {
+        if (!state.selectedIds.has(obj.id)) continue;
+        if (obj.type === "text") {
+          updateObject(this.doc, obj.id, { fontSize }, LOCAL_ORIGIN);
+        }
+      }
+    }, LOCAL_ORIGIN);
+  }
+
+  updateTextContent(id: string, text: string): void {
+    if (useEditorStore.getState().readOnly) return;
+    updateObject(this.doc, id, { text }, LOCAL_ORIGIN);
+  }
+
+  finishTextEditing(id: string, finalText: string): void {
+    const state = useEditorStore.getState();
+    state.setEditingObjectId(null);
+    if (state.readOnly) return;
+
+    const existing = this.getObjectById(id);
+    if (existing === null) return;
+
+    const trimmed = finalText.trim();
+    if (existing.type === "text" && trimmed.length === 0) {
+      deleteObjects(this.doc, [id], LOCAL_ORIGIN);
+      state.clearSelection();
+      return;
+    }
+
+    updateObject(this.doc, id, { text: finalText }, LOCAL_ORIGIN);
+  }
+
+  handlePointerDown(e: PointerEvent): void {
+    if (this.disposed) return;
+    const screen = this.getLocalScreenPoint(e);
+    this.activePointers.set(e.pointerId, screen);
+
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Synthetic PointerEvents in tests may not support pointer capture.
+    }
+
+    // Two-finger touch pan/pinch gesture
+    if (e.pointerType === "touch" && this.activePointers.size === 2) {
+      this.gesture = null;
+      this.draft = null;
+      this.marqueeRect = null;
+      this.renderer.markDirty();
+      return;
+    }
+
+    if (e.button === 1) {
+      e.preventDefault();
+      this.gesture = { kind: "pan", pointerId: e.pointerId, lastScreen: screen };
+      return;
+    }
+
+    if (e.button !== 0) {
+      return;
+    }
+
+    const state = useEditorStore.getState();
+    if (state.editingObjectId !== null) {
+      state.setEditingObjectId(null);
+    }
+
+    if (state.spacePanActive || state.tool === "hand") {
+      this.gesture = { kind: "pan", pointerId: e.pointerId, lastScreen: screen };
+      return;
+    }
+
+    if (state.readOnly) {
+      if (state.tool === "select") {
+        this.gesture = { kind: "pan", pointerId: e.pointerId, lastScreen: screen };
+      }
+      return;
+    }
+
+    const worldPt = screenToWorld(state.camera, screen.x, screen.y);
+
+    switch (state.tool) {
+      case "pen": {
+        const points = [worldPt];
+        this.gesture = { kind: "pen", pointerId: e.pointerId, points };
+        this.draft = {
+          kind: "stroke",
+          points,
+          color: state.strokeColor,
+          width: state.strokeWidth,
+        };
+        this.renderer.markDirty();
+        return;
+      }
+      case "rect":
+      case "ellipse":
+      case "line":
+      case "arrow": {
+        this.gesture = {
+          kind: "shape",
+          pointerId: e.pointerId,
+          tool: state.tool,
+          startWorld: worldPt,
+          currentWorld: worldPt,
+          shiftKey: e.shiftKey,
+        };
+        this.updateShapeDraft();
+        this.renderer.markDirty();
+        return;
+      }
+      case "text": {
+        this.undoManager.stopCapturing();
+        const id = createObject(
+          this.doc,
+          {
+            type: "text",
+            x: worldPt.x,
+            y: worldPt.y,
+            w: DEFAULT_TEXT_WIDTH,
+            h: DEFAULT_TEXT_HEIGHT,
+            rotation: 0,
+            createdBy: this.authorId,
+            text: "",
+            fontSize: state.fontSize,
+            color: state.strokeColor,
+          },
+          LOCAL_ORIGIN,
+        );
+        state.setSelection(new Set([id]));
+        state.setEditingObjectId(id);
+        state.setTool("select");
+        return;
+      }
+      case "sticky": {
+        this.undoManager.stopCapturing();
+        const id = createObject(
+          this.doc,
+          {
+            type: "sticky",
+            x: worldPt.x - DEFAULT_STICKY_WIDTH / 2,
+            y: worldPt.y - DEFAULT_STICKY_HEIGHT / 2,
+            w: DEFAULT_STICKY_WIDTH,
+            h: DEFAULT_STICKY_HEIGHT,
+            rotation: 0,
+            createdBy: this.authorId,
+            text: "",
+            color: state.stickyColor,
+          },
+          LOCAL_ORIGIN,
+        );
+        state.setSelection(new Set([id]));
+        state.setEditingObjectId(id);
+        state.setTool("select");
+        return;
+      }
+      case "select": {
+        this.beginSelectPointerDown(e, worldPt);
+        return;
+      }
+    }
+  }
+
+  handlePointerMove(e: PointerEvent): void {
+    if (this.disposed) return;
+    const screen = this.getLocalScreenPoint(e);
+
+    if (e.pointerType === "touch" && this.activePointers.size === 2) {
+      this.handleTwoFingerTouchMove(e.pointerId, screen);
+      return;
+    }
+    this.activePointers.set(e.pointerId, screen);
+
+    const gesture = this.gesture;
+    if (gesture === null || gesture.pointerId !== e.pointerId) {
+      return;
+    }
+
+    const state = useEditorStore.getState();
+
+    switch (gesture.kind) {
+      case "pan": {
+        const dx = screen.x - gesture.lastScreen.x;
+        const dy = screen.y - gesture.lastScreen.y;
+        gesture.lastScreen = screen;
+        state.setCamera(panByScreenDelta(state.camera, dx, dy));
+        this.renderer.markDirty();
+        return;
+      }
+      case "pen": {
+        const coalesced = typeof e.getCoalescedEvents === "function" ? e.getCoalescedEvents() : [e];
+        const batch = coalesced.length > 0 ? coalesced : [e];
+        for (const ev of batch) {
+          const evScreen = this.getLocalScreenPoint(ev);
+          const wp = screenToWorld(state.camera, evScreen.x, evScreen.y);
+          const last = gesture.points[gesture.points.length - 1];
+          if (last === undefined || Math.hypot(wp.x - last.x, wp.y - last.y) >= 0.5) {
+            gesture.points.push(wp);
+          }
+        }
+        this.draft = {
+          kind: "stroke",
+          points: gesture.points,
+          color: state.strokeColor,
+          width: state.strokeWidth,
+        };
+        this.renderer.markDirty();
+        return;
+      }
+      case "shape": {
+        gesture.currentWorld = screenToWorld(state.camera, screen.x, screen.y);
+        gesture.shiftKey = e.shiftKey;
+        this.updateShapeDraft();
+        this.renderer.markDirty();
+        return;
+      }
+      case "move": {
+        const worldPt = screenToWorld(state.camera, screen.x, screen.y);
+        const dx = worldPt.x - gesture.startWorld.x;
+        const dy = worldPt.y - gesture.startWorld.y;
+        if (Math.hypot(dx, dy) * state.camera.zoom >= 1) {
+          gesture.moved = true;
+        }
+        gesture.initialBoxes.forEach((box, id) => {
+          this.transformOverrides.set(id, {
+            x: box.x + dx,
+            y: box.y + dy,
+            w: box.w,
+            h: box.h,
+          });
+        });
+        this.renderer.markDirty();
+        return;
+      }
+      case "resize": {
+        const worldPt = screenToWorld(state.camera, screen.x, screen.y);
+        const dx = worldPt.x - gesture.startWorld.x;
+        const dy = worldPt.y - gesture.startWorld.y;
+        gesture.resized = true;
+        const initSel = gesture.initialSelectionRect;
+        const nextSel = applyResizeToRect(initSel, gesture.handle, dx, dy);
+        const scaleX = initSel.w > 0 ? nextSel.w / initSel.w : 1;
+        const scaleY = initSel.h > 0 ? nextSel.h / initSel.h : 1;
+
+        gesture.initialBoxes.forEach((box, id) => {
+          this.transformOverrides.set(id, {
+            x: nextSel.x + (box.x - initSel.x) * scaleX,
+            y: nextSel.y + (box.y - initSel.y) * scaleY,
+            w: Math.max(4, box.w * scaleX),
+            h: Math.max(4, box.h * scaleY),
+          });
+        });
+        this.renderer.markDirty();
+        return;
+      }
+      case "marquee": {
+        gesture.currentWorld = screenToWorld(state.camera, screen.x, screen.y);
+        this.marqueeRect = normalizeRect(gesture.startWorld, gesture.currentWorld);
+        this.renderer.markDirty();
+        return;
+      }
+    }
+  }
+
+  handlePointerUp(e: PointerEvent): void {
+    if (this.disposed) return;
+    this.activePointers.delete(e.pointerId);
+
+    const gesture = this.gesture;
+    if (gesture === null || gesture.pointerId !== e.pointerId) {
+      return;
+    }
+    this.gesture = null;
+
+    const state = useEditorStore.getState();
+
+    switch (gesture.kind) {
+      case "pan":
+        return;
+      case "pen": {
+        this.draft = null;
+        this.commitPenStroke(gesture.points, state.strokeColor, state.strokeWidth);
+        this.renderer.markDirty();
+        return;
+      }
+      case "shape": {
+        this.draft = null;
+        this.commitShapeGesture(gesture);
+        this.renderer.markDirty();
+        return;
+      }
+      case "move": {
+        if (gesture.moved && this.transformOverrides.size > 0) {
+          this.commitTransformOverrides();
+        }
+        this.transformOverrides.clear();
+        this.renderer.markDirty();
+        return;
+      }
+      case "resize": {
+        if (gesture.resized && this.transformOverrides.size > 0) {
+          this.commitTransformOverrides();
+        }
+        this.transformOverrides.clear();
+        this.renderer.markDirty();
+        return;
+      }
+      case "marquee": {
+        const rect = this.marqueeRect;
+        this.marqueeRect = null;
+        if (rect !== null && (rect.w > 2 || rect.h > 2)) {
+          const box = rectToBBox(rect);
+          const hitIds = this.spatialIndex.queryBBox(box);
+          const nextSelected = gesture.additive ? new Set(state.selectedIds) : new Set<string>();
+          for (const obj of this.objects) {
+            if (hitIds.has(obj.id) && boxesIntersect(getObjectBBox(obj), box)) {
+              nextSelected.add(obj.id);
+            }
+          }
+          state.setSelection(nextSelected);
+        }
+        this.renderer.markDirty();
+        return;
+      }
+    }
+  }
+
+  handleDoubleClick(e: MouseEvent): void {
+    const state = useEditorStore.getState();
+    if (state.readOnly || state.tool !== "select") {
+      return;
+    }
+    const screen = this.getLocalScreenPoint(e);
+    const worldPt = screenToWorld(state.camera, screen.x, screen.y);
+    const hit = findTopObjectAtPoint(
+      this.objects,
+      this.spatialIndex,
+      this.renderer.getStrokeCache(),
+      worldPt,
+      6 / state.camera.zoom,
+    );
+    if (hit !== null && (hit.type === "text" || hit.type === "sticky")) {
+      state.setSelection(new Set([hit.id]));
+      state.setEditingObjectId(hit.id);
+    }
+  }
+
+  handleWheel(e: WheelEvent): void {
+    e.preventDefault();
+    const state = useEditorStore.getState();
+    const screen = this.getLocalScreenPoint(e);
+
+    if (e.ctrlKey || e.metaKey) {
+      const factor = Math.exp(-e.deltaY * 0.004);
+      const nextZoom = clampZoom(state.camera.zoom * factor);
+      state.setCamera(zoomAtPoint(state.camera, screen.x, screen.y, nextZoom));
+    } else {
+      state.setCamera(panByScreenDelta(state.camera, -e.deltaX, -e.deltaY));
+    }
+    this.renderer.markDirty();
+  }
+
+  handleZoomShortcut(action: "in" | "out" | "reset"): void {
+    const state = useEditorStore.getState();
+    const cx = this.viewportWidth / 2;
+    const cy = this.viewportHeight / 2;
+    if (action === "in") {
+      state.zoomBy(ZOOM_STEP, cx, cy);
+    } else if (action === "out") {
+      state.zoomBy(1 / ZOOM_STEP, cx, cy);
+    } else {
+      state.resetZoom(this.viewportWidth, this.viewportHeight);
+    }
+    this.renderer.markDirty();
+  }
+
+  private beginSelectPointerDown(e: PointerEvent, worldPt: Point): void {
+    const state = useEditorStore.getState();
+    const toleranceWorld = 6 / state.camera.zoom;
+
+    // 1. Check resize handles on existing selection first
+    if (state.selectedIds.size > 0) {
+      const selectedObjects = this.objects.filter((o) => state.selectedIds.has(o.id));
+      const selRect = getSelectionRect(selectedObjects);
+      if (selRect !== null) {
+        const handle = hitTestResizeHandle(selRect, worldPt, 8 / state.camera.zoom);
+        if (handle !== null) {
+          const initialBoxes = new Map<string, Rect>();
+          for (const obj of selectedObjects) {
+            initialBoxes.set(obj.id, { x: obj.x, y: obj.y, w: obj.w, h: obj.h });
+          }
+          this.gesture = {
+            kind: "resize",
+            pointerId: e.pointerId,
+            handle,
+            startWorld: worldPt,
+            initialSelectionRect: selRect,
+            initialBoxes,
+            resized: false,
+          };
+          return;
+        }
+      }
+    }
+
+    // 2. Hit test objects front-to-back
+    const hit = findTopObjectAtPoint(
+      this.objects,
+      this.spatialIndex,
+      this.renderer.getStrokeCache(),
+      worldPt,
+      toleranceWorld,
+    );
+
+    if (hit !== null) {
+      if (e.shiftKey) {
+        state.toggleSelection(hit.id);
+        this.renderer.markDirty();
+        return;
+      }
+      if (!state.selectedIds.has(hit.id)) {
+        state.setSelection(new Set([hit.id]));
+      }
+      const nextSelected = useEditorStore.getState().selectedIds;
+      const initialBoxes = new Map<string, Rect>();
+      for (const obj of this.objects) {
+        if (nextSelected.has(obj.id)) {
+          initialBoxes.set(obj.id, { x: obj.x, y: obj.y, w: obj.w, h: obj.h });
+        }
+      }
+      this.gesture = {
+        kind: "move",
+        pointerId: e.pointerId,
+        startWorld: worldPt,
+        initialBoxes,
+        moved: false,
+      };
+      this.renderer.markDirty();
+      return;
+    }
+
+    // 3. Empty canvas -> marquee select
+    if (!e.shiftKey) {
+      state.clearSelection();
+    }
+    this.gesture = {
+      kind: "marquee",
+      pointerId: e.pointerId,
+      startWorld: worldPt,
+      additive: e.shiftKey,
+      currentWorld: worldPt,
+    };
+    this.marqueeRect = { x: worldPt.x, y: worldPt.y, w: 0, h: 0 };
+    this.renderer.markDirty();
+  }
+
+  private handleTwoFingerTouchMove(pointerId: number, screen: Point): void {
+    const entries = Array.from(this.activePointers.entries());
+    const other = entries.find(([id]) => id !== pointerId);
+    const prevSelf = this.activePointers.get(pointerId);
+    this.activePointers.set(pointerId, screen);
+    if (other === undefined || prevSelf === undefined) {
+      return;
+    }
+
+    const otherPt = other[1];
+    const prevMid = { x: (prevSelf.x + otherPt.x) / 2, y: (prevSelf.y + otherPt.y) / 2 };
+    const nextMid = { x: (screen.x + otherPt.x) / 2, y: (screen.y + otherPt.y) / 2 };
+    const prevDist = Math.hypot(prevSelf.x - otherPt.x, prevSelf.y - otherPt.y);
+    const nextDist = Math.hypot(screen.x - otherPt.x, screen.y - otherPt.y);
+
+    const state = useEditorStore.getState();
+    let cam = panByScreenDelta(state.camera, nextMid.x - prevMid.x, nextMid.y - prevMid.y);
+    if (prevDist > 1 && nextDist > 1) {
+      cam = zoomAtPoint(cam, nextMid.x, nextMid.y, clampZoom(cam.zoom * (nextDist / prevDist)));
+    }
+    state.setCamera(cam);
+    this.renderer.markDirty();
+  }
+
+  private updateShapeDraft(): void {
+    const g = this.gesture;
+    if (g === null || g.kind !== "shape") return;
+    const state = useEditorStore.getState();
+
+    if (g.tool === "rect" || g.tool === "ellipse") {
+      const endPt = constrainShapePoint(g.startWorld, g.currentWorld, g.shiftKey);
+      this.draft = {
+        kind: g.tool,
+        rect: normalizeRect(g.startWorld, endPt),
+        fill: state.fillColor,
+        stroke: state.strokeColor,
+        strokeWidth: state.strokeWidth,
+      };
+    } else {
+      const endPt = snapLineAngle(g.startWorld, g.currentWorld, g.shiftKey);
+      this.draft = {
+        kind: g.tool,
+        from: g.startWorld,
+        to: endPt,
+        stroke: state.strokeColor,
+        strokeWidth: state.strokeWidth,
+      };
+    }
+  }
+
+  private commitPenStroke(points: readonly Point[], color: string, width: number): void {
+    const first = points[0];
+    if (first === undefined) return;
+    this.undoManager.stopCapturing();
+
+    let minX = first.x;
+    let minY = first.y;
+    let maxX = first.x;
+    let maxY = first.y;
+    for (const pt of points) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+
+    const packed = packStrokePoints(points, minX, minY);
+    if (packed.byteLength < 4) return;
+
+    createObject(
+      this.doc,
+      {
+        type: "stroke",
+        x: minX,
+        y: minY,
+        w: maxX - minX,
+        h: maxY - minY,
+        rotation: 0,
+        createdBy: this.authorId,
+        points: packed,
+        color,
+        width,
+      },
+      LOCAL_ORIGIN,
+    );
+  }
+
+  private commitShapeGesture(g: Extract<ActiveGesture, { kind: "shape" }>): void {
+    const state = useEditorStore.getState();
+    this.undoManager.stopCapturing();
+
+    if (g.tool === "rect" || g.tool === "ellipse") {
+      const endPt = constrainShapePoint(g.startWorld, g.currentWorld, g.shiftKey);
+      const rect = normalizeRect(g.startWorld, endPt);
+      if (rect.w * state.camera.zoom < MIN_DRAG_PX && rect.h * state.camera.zoom < MIN_DRAG_PX) {
+        return;
+      }
+      createObject(
+        this.doc,
+        {
+          type: g.tool,
+          x: rect.x,
+          y: rect.y,
+          w: rect.w,
+          h: rect.h,
+          rotation: 0,
+          createdBy: this.authorId,
+          fill: state.fillColor,
+          stroke: state.strokeColor,
+          strokeWidth: state.strokeWidth,
+        },
+        LOCAL_ORIGIN,
+      );
+      return;
+    }
+
+    const endPt = snapLineAngle(g.startWorld, g.currentWorld, g.shiftKey);
+    const distScreen =
+      Math.hypot(endPt.x - g.startWorld.x, endPt.y - g.startWorld.y) * state.camera.zoom;
+    if (distScreen < MIN_DRAG_PX) {
+      return;
+    }
+    const rect = normalizeRect(g.startWorld, endPt);
+    const x1 = rect.w === 0 ? 0 : g.startWorld.x <= endPt.x ? 0 : 1;
+    const y1 = rect.h === 0 ? 0 : g.startWorld.y <= endPt.y ? 0 : 1;
+    const x2 = rect.w === 0 ? 0 : 1 - x1;
+    const y2 = rect.h === 0 ? 0 : 1 - y1;
+
+    createObject(
+      this.doc,
+      {
+        type: g.tool,
+        x: rect.x,
+        y: rect.y,
+        w: rect.w,
+        h: rect.h,
+        rotation: 0,
+        createdBy: this.authorId,
+        fill: "transparent",
+        stroke: state.strokeColor,
+        strokeWidth: state.strokeWidth,
+        x1,
+        y1,
+        x2,
+        y2,
+      },
+      LOCAL_ORIGIN,
+    );
+  }
+
+  private commitTransformOverrides(): void {
+    this.undoManager.stopCapturing();
+    this.doc.transact(() => {
+      this.transformOverrides.forEach((rect, id) => {
+        const patch: BoardObjectPatch = {
+          x: rect.x,
+          y: rect.y,
+          w: rect.w,
+          h: rect.h,
+        };
+        updateObject(this.doc, id, patch, LOCAL_ORIGIN);
+      });
+    }, LOCAL_ORIGIN);
+  }
+
+  private syncObjectsFromDoc(): void {
+    const { valid } = readAllObjects(this.doc);
+    this.objects = valid;
+    this.spatialIndex.rebuild(valid);
+    const activeIds = new Set(valid.map((o) => o.id));
+    this.renderer.pruneCache(activeIds);
+
+    const state = useEditorStore.getState();
+    state.setObjectCount(valid.length);
+    state.setHistoryFlags(this.undoManager.canUndo(), this.undoManager.canRedo());
+
+    this.renderer.markDirty();
+    this.onObjectsChanged?.();
+  }
+
+  private clearOrphanSelection(): void {
+    const state = useEditorStore.getState();
+    if (state.selectedIds.size === 0) return;
+    const active = new Set(this.objects.map((o) => o.id));
+    const kept = new Set<string>();
+    state.selectedIds.forEach((id) => {
+      if (active.has(id)) kept.add(id);
+    });
+    if (kept.size !== state.selectedIds.size) {
+      state.setSelection(kept);
+    }
+  }
+
+  private getRenderSceneState(): RenderSceneState {
+    const state = useEditorStore.getState();
+    let renderObjects = this.objects;
+
+    if (this.transformOverrides.size > 0) {
+      renderObjects = this.objects.map((obj) => {
+        const override = this.transformOverrides.get(obj.id);
+        return override !== undefined ? { ...obj, ...override } : obj;
+      });
+    }
+
+    return {
+      objects: renderObjects,
+      spatialIndex: this.spatialIndex,
+      camera: state.camera,
+      selectedIds: state.selectedIds,
+      editingObjectId: state.editingObjectId,
+      marqueeRect: this.marqueeRect,
+      draft: this.draft,
+      showGrid: state.showGrid,
+    };
+  }
+
+  private getLocalScreenPoint(e: { clientX: number; clientY: number }): Point {
+    const rect = this.canvas.getBoundingClientRect();
+    return {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+    };
+  }
+}

@@ -55,18 +55,18 @@ Never include stack traces, SQL, or internal IDs of other users. Unknown JSON fi
 | GET (upgrade) | `/ws/boards/{id}?ticket=…` | Origin must be in allowlist, else `403` before upgrade. |
 
 ### WebSocket protocol (binary frames only; text frames → close `1003`)
-Frame = `[type: u8][payload…]`. Max frame 1 MiB.
+Frame = `[type: u8][payload…]`. Max frame 1 MiB. Fixed-width numbers and `f32` values are big-endian (network byte order); `varuint` uses canonical unsigned LEB128 (up to 64 bits).
 
 | Type | Name | Dir | Payload |
 |---|---|---|---|
-| `0x00` | SYNC_STEP1 | both | Yjs state vector (y-protocols) |
-| `0x01` | SYNC_STEP2 | both | Yjs update (diff for the sender's state vector) |
+| `0x00` | SYNC_STEP1 | both | Yjs state vector V1 (`y-protocols`, non-empty) |
+| `0x01` | SYNC_STEP2 | both | Yjs update V1 (diff for the sender's state vector) |
 | `0x02` | UPDATE | both | Yjs update V1. Server drops it and sends CONTROL `read_only` if sender is a viewer |
-| `0x10` | PRESENCE_LOCAL | c→s | `varuint clientSeq, f32 x, f32 y, u8 tool, u32 selectionHash` (≤ 30 Hz, server clamps to 20 Hz) |
-| `0x11` | PRESENCE_BATCH | s→c | `varuint n, n × (u32 connId, f32 x, f32 y, u8 tool)` + joins/leaves with `(connId, userId, name, color)` |
-| `0x12` | LIVE_STROKE | both | `u32 strokeId, u8 flags(start/end), n × (i16 dx, i16 dy), style`; lossy |
+| `0x10` | PRESENCE_LOCAL | c→s | `varuint clientSeq, f32 x, f32 y, u8 tool, u32 selectionHash` (≤ 30 Hz, server clamps to 20 Hz; finite floats) |
+| `0x11` | PRESENCE_BATCH | s→c | `varuint cursorCount, cursors × (u32 connId, f32 x, f32 y, u8 tool), varuint joinCount, joins × (u32 connId, [u8;16] userId, varstr name, varstr color), varuint leaveCount, leaves × u32 connId` |
+| `0x12` | LIVE_STROKE | both | `u32 strokeId, u8 flags(0x01 start / 0x02 end), varuint pointCount, points × (i16 dx, i16 dy), u8 hasStyle (0\|1)` + optional `(f32 originX, f32 originY, f32 width, varstr color)`; lossy |
 | `0x20` | CONTROL | s→c | small JSON: `{ "code": "read_only"\|"limit_reached"\|"role_changed"\|"server_restarting", "detail": "..." }` |
-| `0x21` | CONTROL_ACK | c→s | reserved |
+| `0x21` | CONTROL_ACK | c→s | reserved (≤ 256 bytes) |
 
 Close codes: `1000` normal · `1001` going away · `1012` service restart · `1013` try again (backpressure) ·
 `4401` unauthorized · `4403` forbidden / role revoked · `4404` board not found or deleted · `4408` ticket expired/used ·

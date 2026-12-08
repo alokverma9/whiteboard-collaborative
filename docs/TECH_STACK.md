@@ -76,7 +76,8 @@ for ticket auth and extra message types), `localStorage` for tokens, any CDN-loa
 |---|---|---|
 | rustc | `1.99.1` (`58cf8f9c3 2026-10-13`, pinned in `rust-toolchain.toml`) | 2026-12-08 |
 | node / pnpm | `v24.22.1` (`.nvmrc`) / `12.21.0` (`packageManager`) | 2026-12-08 |
-| axum / yrs / sqlx | `axum 0.8.9` (`tower 0.5.3`, `tower-http 0.7.1`, `tokio 1.54.1`) / _yrs pending in P06_ / `sqlx 0.9.1` | 2026-12-08 |
+| axum / yrs / sqlx | `axum 0.8.9` (`ws`, `tower 0.5.3`, `tower-http 0.7.1`, `tokio 1.54.1`) / `yrs 0.28.2` / `sqlx 0.9.1` | 2026-12-08 |
+| realtime (P06) | `yrs 0.28.2`, `futures-util 0.3.34`, `tokio-tungstenite 0.29.0` (dev), `libfuzzer-sys 0.4.13` (fuzz) | 2026-12-08 |
 | auth / cache (P03) | `jsonwebtoken 9.3.1`, `moka 0.12.16`, `reqwest 0.12.28` (`rustls`), `wiremock 0.6.5` (dev) | 2026-12-08 |
 | boards / share links (P04) | `governor 0.10.4`, `sha2 0.11.3`, `rand 0.10.4`, `subtle 2.6.1`, `unicode-normalization 0.1.26`, `proptest 1.12.0` (dev) | 2026-12-08 |
 | react / vite / yjs | `react 19.3.1` / `vite 8.4.1` / _yjs pending in P07_ (`typescript 6.0.3`, `tailwindcss 4.3.5`, `vitest 5.1.2`) | 2026-12-08 |

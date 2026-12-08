@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-08
+
+### Added
+
+- Binary WebSocket protocol frame codec (`0x00..0x21`) in `inkroom-realtime` with strict bounds, zero-copy `Bytes` payload slicing, defensive Yjs V1 pre-validation (`yjs_guard`), `proptest` round-trip/fuzz tests, and `cargo-fuzz` targets (`decode_frame`, `decode_yjs_update`).
+- Single-use `moka`-backed WebSocket ticket service (30 s TTL, 256-bit random, bound to user, board, role, and Origin) and `POST /api/v1/boards/{id}/ws-ticket`.
+- Uncompressed `GET /ws/boards/{id}?ticket=...` WebSocket gateway enforcing strict `Origin` allowlist before upgrade (`403`), single-use ticket consumption (`4408`/`4403`), per-IP (`20`) and per-room (`50`) connection caps (`4429`), and binary-only frames (`1003`).
+- Per-connection reader/writer tasks with bounded reliable (`256`) and drop-oldest lossy (`64`) queues, `biased` select priority, 20 s / 60 s ping/pong heartbeats, 5-strike malformed-frame disconnect (`1002`), and token-bucket `UPDATE` rate limiting (`200/s`, burst `400`).
+- Room-per-actor registry (`get_or_spawn`, idle eviction, graceful shutdown `1012`) owning `yrs::Doc` (GC enabled), `SYNC_STEP1`/`SYNC_STEP2`/`UPDATE` sync, 20 Hz coalesced `PRESENCE_BATCH`, viewer write enforcement (`CONTROL read_only`), and Prometheus realtime metrics.
+
 ## [0.1.0] - 2026-12-08
 
 ### Added

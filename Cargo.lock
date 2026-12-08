@@ -1242,6 +1242,7 @@ name = "inkroom-realtime"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "governor",
  "inkroom-core",
  "metrics",

@@ -227,6 +227,9 @@ export function BoardEditorPage({
         onStatusChange: (status) => {
           setConnectionStatus(status);
         },
+        onLiveStroke: (frame) => {
+          controller.applyRemoteLiveStroke(frame);
+        },
         onControl: (msg) => {
           if (msg.code === "read_only") {
             setServerReadOnly(true);
@@ -271,6 +274,9 @@ export function BoardEditorPage({
         },
       });
       providerRef.current = provider;
+      controller.setLiveStrokeEmitter((frame) => {
+        provider?.sendLiveStroke(frame);
+      });
       setConnectionStatus(provider.getStatus());
       provider.connect();
       void syncBoardRole();
@@ -278,6 +284,7 @@ export function BoardEditorPage({
 
     return () => {
       metaAbort.abort();
+      controller.setLiveStrokeEmitter(null);
       provider?.dispose();
       providerRef.current = null;
       setConnectionStatus(null);

@@ -4,6 +4,7 @@ import { BoardSpatialIndex, createDefaultCamera, packStrokePoints } from "../geo
 import {
   BoardRenderer,
   DEFAULT_INK_HEX,
+  MAX_REMOTE_LIVE_STROKES_PER_FRAME,
   resolveCanvasDisplayColor,
   type RenderSceneState,
 } from "./index";
@@ -167,5 +168,66 @@ describe("BoardRenderer", () => {
     expect(resolveCanvasDisplayColor(DEFAULT_INK_HEX, light)).toBe(DEFAULT_INK_HEX);
     expect(resolveCanvasDisplayColor("#e5484d", dark)).toBe("#e5484d");
     expect(resolveCanvasDisplayColor("transparent", dark)).toBe("transparent");
+  });
+
+  it("caps per-frame drawn objects and remote live strokes", () => {
+    const canvas = document.createElement("canvas");
+    const mock = createMockContext();
+    vi.spyOn(canvas, "getContext").mockReturnValue(mock.ctx);
+
+    const objects: BoardObject[] = [];
+    for (let i = 0; i < 100; i += 1) {
+      objects.push({
+        id: `rect-${String(i)}`,
+        type: "rect",
+        x: i * 2,
+        y: 10,
+        w: 20,
+        h: 20,
+        rotation: 0,
+        z: `a${String(i).padStart(4, "0")}`,
+        createdBy: "u1",
+        createdAt: 1,
+        fill: "transparent",
+        stroke: "#3e63dd",
+        strokeWidth: 2,
+      });
+    }
+
+    const spatialIndex = new BoardSpatialIndex();
+    spatialIndex.rebuild(objects);
+
+    const remoteLiveStrokes = Array.from(
+      { length: MAX_REMOTE_LIVE_STROKES_PER_FRAME + 20 },
+      () => ({
+        points: [
+          { x: 10, y: 10 },
+          { x: 20, y: 20 },
+        ],
+        color: "#e5484d",
+        width: 3,
+      }),
+    );
+
+    const state: RenderSceneState = {
+      objects,
+      spatialIndex,
+      camera: createDefaultCamera(),
+      selectedIds: new Set(),
+      editingObjectId: null,
+      marqueeRect: null,
+      draft: null,
+      remoteLiveStrokes,
+      maxDrawnObjectsPerFrame: 15,
+      showGrid: false,
+    };
+
+    const renderer = new BoardRenderer(canvas, () => state);
+    renderer.resize(800, 600, 1);
+    renderer.renderNow();
+
+    // 15 rects drawn (plus 1 fillRect background clear)
+    expect(mock.drawCalls.rect).toBe(16);
+    expect(mock.drawCalls.stroke).toBe(MAX_REMOTE_LIVE_STROKES_PER_FRAME);
   });
 });

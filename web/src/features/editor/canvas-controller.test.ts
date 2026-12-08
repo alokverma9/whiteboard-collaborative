@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as Y from "yjs";
+import { REMOTE_ORIGIN, createObject, getObjectsMap } from "../../lib/crdt";
+import { LIVE_STROKE_FLAG_END, LIVE_STROKE_FLAG_START, type LiveStrokeFrame } from "../../lib/ws";
 import { BoardController } from "./canvas-controller";
 import { useEditorStore } from "./editor-store";
 
@@ -46,6 +49,10 @@ function pointerEvent(
 }
 
 describe("BoardController tools & selection", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   beforeEach(() => {
     useEditorStore.getState().resetForBoard(false);
   });
@@ -173,6 +180,109 @@ describe("BoardController tools & selection", () => {
     ctrl.handlePointerMove(pointerEvent("move", 360, 360));
     ctrl.handlePointerUp(pointerEvent("up", 360, 360));
     expect(ctrl.getObjects()).toHaveLength(2);
+    ctrl.dispose();
+  });
+
+  it("streams LIVE_STROKE frames while drawing and replaces remote ephemeral stroke on commit", () => {
+    vi.useFakeTimers();
+    const senderCanvas = createCanvas();
+    const receiverCanvas = createCanvas();
+    const sender = new BoardController(senderCanvas, { authorId: "u1" });
+    const receiver = new BoardController(receiverCanvas, { authorId: "u2" });
+    sender.resize(1000, 800, 1);
+    receiver.resize(1000, 800, 1);
+
+    const emitted: LiveStrokeFrame[] = [];
+    sender.setLiveStrokeEmitter((frame) => {
+      emitted.push(frame);
+      receiver.applyRemoteLiveStroke(frame);
+    });
+
+    useEditorStore.getState().setTool("pen");
+    sender.handlePointerDown(pointerEvent("down", 100, 100));
+    expect(emitted.length).toBeGreaterThanOrEqual(1);
+    expect((emitted[0]?.flags ?? 0) & LIVE_STROKE_FLAG_START).toBe(LIVE_STROKE_FLAG_START);
+    expect(receiver.getRemoteLiveStrokes()).toHaveLength(1);
+
+    sender.handlePointerMove(pointerEvent("move", 120, 115));
+    vi.advanceTimersByTime(25);
+    sender.handlePointerMove(pointerEvent("move", 150, 140));
+    sender.handlePointerUp(pointerEvent("up", 150, 140));
+
+    const lastFrame = emitted[emitted.length - 1];
+    expect((lastFrame?.flags ?? 0) & LIVE_STROKE_FLAG_END).toBe(LIVE_STROKE_FLAG_END);
+    expect(receiver.getRemoteLiveStrokes()[0]?.points.length).toBeGreaterThanOrEqual(3);
+
+    // Sync committed doc update from sender -> receiver: matching ephemeral stroke is replaced
+    const update = Y.encodeStateAsUpdate(sender.doc);
+    Y.applyUpdate(receiver.doc, update, REMOTE_ORIGIN);
+    expect(receiver.getObjects()).toHaveLength(1);
+    expect(receiver.getRemoteLiveStrokes()).toHaveLength(0);
+
+    sender.dispose();
+    receiver.dispose();
+  });
+
+  it("drops hostile remote objects and invalid live strokes without crashing", () => {
+    const canvas = createCanvas();
+    const ctrl = new BoardController(canvas, { authorId: "u1" });
+    ctrl.resize(1000, 800, 1);
+
+    // Valid remote object + hostile entries
+    createObject(
+      ctrl.doc,
+      {
+        id: "valid-remote",
+        type: "rect",
+        x: 10,
+        y: 10,
+        w: 50,
+        h: 50,
+        rotation: 0,
+        createdBy: "peer",
+        fill: "transparent",
+        stroke: "#1b1c1f",
+        strokeWidth: 2,
+      },
+      REMOTE_ORIGIN,
+    );
+
+    ctrl.doc.transact(() => {
+      const objects = getObjectsMap(ctrl.doc);
+      const badColor = new Y.Map<unknown>();
+      badColor.set("type", "rect");
+      badColor.set("x", 0);
+      badColor.set("y", 0);
+      badColor.set("w", 20);
+      badColor.set("h", 20);
+      badColor.set("rotation", 0);
+      badColor.set("z", "a1");
+      badColor.set("createdBy", "attacker");
+      badColor.set("createdAt", 1);
+      badColor.set("fill", "javascript:alert(1)");
+      badColor.set("stroke", "#1b1c1f");
+      badColor.set("strokeWidth", 2);
+      objects.set("hostile-1", badColor);
+    }, REMOTE_ORIGIN);
+
+    expect(ctrl.getObjects().map((o) => o.id)).toEqual(["valid-remote"]);
+    expect(ctrl.getLastRejectedCount()).toBe(1);
+
+    // Invalid live stroke color / NaN coordinates dropped safely
+    ctrl.applyRemoteLiveStroke({
+      strokeId: 99,
+      flags: LIVE_STROKE_FLAG_START,
+      points: [{ dx: 0, dy: 0 }],
+      style: { originX: 0, originY: 0, width: 3, color: "url(evil)" },
+    });
+    ctrl.applyRemoteLiveStroke({
+      strokeId: 100,
+      flags: LIVE_STROKE_FLAG_START,
+      points: [{ dx: 0, dy: 0 }],
+      style: { originX: Number.POSITIVE_INFINITY, originY: 0, width: 3, color: "#1b1c1f" },
+    });
+    expect(ctrl.getRemoteLiveStrokes()).toHaveLength(0);
+
     ctrl.dispose();
   });
 });

@@ -1,6 +1,8 @@
 import * as Y from "yjs";
 import {
+  HexColorSchema,
   LOCAL_ORIGIN,
+  MAX_COORDINATE,
   computeZOrderUpdates,
   createBoardDoc,
   createObject,
@@ -17,6 +19,7 @@ import {
 } from "../../lib/crdt";
 import {
   BoardSpatialIndex,
+  STROKE_QUANT_SCALE,
   ZOOM_STEP,
   applyResizeToRect,
   boxesIntersect,
@@ -34,7 +37,20 @@ import {
   type Rect,
   type ResizeHandleId,
 } from "../../lib/geometry";
-import { BoardRenderer, type EphemeralDraft, type RenderSceneState } from "../../lib/render";
+import {
+  BoardRenderer,
+  MAX_REMOTE_LIVE_STROKES_PER_FRAME,
+  type EphemeralDraft,
+  type RemoteLiveStrokeDraft,
+  type RenderSceneState,
+} from "../../lib/render";
+import {
+  LIVE_STROKE_FLAG_END,
+  LIVE_STROKE_FLAG_START,
+  MAX_LIVE_STROKE_POINTS,
+  type LiveStrokeFrame,
+  type StrokeDelta,
+} from "../../lib/ws";
 import { useEditorStore } from "./editor-store";
 import { findTopObjectAtPoint } from "./hit-testing";
 
@@ -44,6 +60,47 @@ const DEFAULT_TEXT_HEIGHT = 36;
 const DEFAULT_STICKY_WIDTH = 180;
 const DEFAULT_STICKY_HEIGHT = 160;
 const MIN_DRAG_PX = 4;
+const LIVE_STROKE_BATCH_MS = 20;
+const MAX_REMOTE_LIVE_STROKE_POINTS = 10_000;
+const LIVE_STROKE_END_GRACE_MS = 400;
+const LIVE_STROKE_STALE_MS = 10_000;
+const MAX_I16_STEP = 32_767;
+const MIN_I16_STEP = -32_768;
+
+interface PenLiveStreamState {
+  readonly strokeId: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly width: number;
+  readonly color: string;
+  qx: number;
+  qy: number;
+  sentStart: boolean;
+  pending: StrokeDelta[];
+  flushTimer: ReturnType<typeof setTimeout> | null;
+}
+
+interface RemoteLiveStrokeEntry {
+  readonly strokeId: number;
+  readonly originX: number;
+  readonly originY: number;
+  readonly width: number;
+  readonly color: string;
+  readonly points: Point[];
+  qx: number;
+  qy: number;
+  endedAt: number | null;
+  updatedAt: number;
+}
+
+function generateLiveStrokeId(): number {
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const buf = new Uint32Array(1);
+    crypto.getRandomValues(buf);
+    return (buf[0] ?? 1) || 1;
+  }
+  return Math.max(1, Math.floor(Math.random() * 0xffff_fffe) + 1);
+}
 
 type ActiveGesture =
   | {
@@ -55,6 +112,7 @@ type ActiveGesture =
       readonly kind: "pen";
       readonly pointerId: number;
       readonly points: Point[];
+      readonly liveStream: PenLiveStreamState | null;
     }
   | {
       readonly kind: "shape";
@@ -212,7 +270,9 @@ export class BoardController {
   private readonly onObjectsChanged?: () => void;
 
   private objects: readonly BoardObject[] = [];
+  private knownObjectIds = new Set<string>();
   private readonly transformOverrides = new Map<string, Rect>();
+  private readonly remoteLiveStrokes = new Map<number, RemoteLiveStrokeEntry>();
   private readonly activePointers = new Map<number, Point>();
   private gesture: ActiveGesture | null = null;
   private draft: EphemeralDraft | null = null;
@@ -220,6 +280,8 @@ export class BoardController {
   private viewportWidth = 0;
   private viewportHeight = 0;
   private lastRejectedCount = 0;
+  private liveStrokeEmitter: ((frame: LiveStrokeFrame) => void) | null = null;
+  private liveCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
   private readonly handleDocUpdate = (): void => {
@@ -259,12 +321,113 @@ export class BoardController {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    if (
+      this.gesture?.kind === "pen" &&
+      this.gesture.liveStream?.flushTimer !== null &&
+      this.gesture.liveStream !== null
+    ) {
+      clearTimeout(this.gesture.liveStream.flushTimer);
+      this.gesture.liveStream.flushTimer = null;
+    }
+    if (this.liveCleanupTimer !== null) {
+      clearTimeout(this.liveCleanupTimer);
+      this.liveCleanupTimer = null;
+    }
+    this.remoteLiveStrokes.clear();
     this.doc.off("afterTransaction", this.handleDocUpdate);
     this.undoManager.off("stack-item-added", this.handleUndoChange);
     this.undoManager.off("stack-item-popped", this.handleUndoChange);
     this.undoManager.destroy();
     this.renderer.stop();
     this.doc.destroy();
+  }
+
+  setLiveStrokeEmitter(emitter: ((frame: LiveStrokeFrame) => void) | null): void {
+    this.liveStrokeEmitter = emitter;
+  }
+
+  getRemoteLiveStrokes(): readonly RemoteLiveStrokeDraft[] {
+    const out: RemoteLiveStrokeDraft[] = [];
+    this.remoteLiveStrokes.forEach((entry) => {
+      if (entry.points.length > 0) {
+        out.push({
+          points: entry.points,
+          color: entry.color,
+          width: entry.width,
+        });
+      }
+    });
+    return out;
+  }
+
+  applyRemoteLiveStroke(frame: LiveStrokeFrame): void {
+    if (this.disposed) return;
+    if (frame.points.length > MAX_LIVE_STROKE_POINTS) return;
+    const now = Date.now();
+    this.pruneExpiredLiveStrokes(now);
+
+    if ((frame.flags & LIVE_STROKE_FLAG_START) !== 0) {
+      const style = frame.style;
+      if (style === null) return;
+      if (
+        !Number.isFinite(style.originX) ||
+        !Number.isFinite(style.originY) ||
+        Math.abs(style.originX) > MAX_COORDINATE ||
+        Math.abs(style.originY) > MAX_COORDINATE ||
+        !Number.isFinite(style.width) ||
+        style.width <= 0 ||
+        style.width > 256 ||
+        !HexColorSchema.safeParse(style.color).success
+      ) {
+        return;
+      }
+      if (
+        !this.remoteLiveStrokes.has(frame.strokeId) &&
+        this.remoteLiveStrokes.size >= MAX_REMOTE_LIVE_STROKES_PER_FRAME
+      ) {
+        const oldestKey = this.remoteLiveStrokes.keys().next().value;
+        if (oldestKey !== undefined) {
+          this.remoteLiveStrokes.delete(oldestKey);
+        }
+      }
+      this.remoteLiveStrokes.set(frame.strokeId, {
+        strokeId: frame.strokeId,
+        originX: style.originX,
+        originY: style.originY,
+        width: style.width,
+        color: style.color,
+        points: [],
+        qx: 0,
+        qy: 0,
+        endedAt: null,
+        updatedAt: now,
+      });
+    }
+
+    const entry = this.remoteLiveStrokes.get(frame.strokeId);
+    if (entry === undefined) {
+      return;
+    }
+
+    for (const delta of frame.points) {
+      if (entry.points.length >= MAX_REMOTE_LIVE_STROKE_POINTS) {
+        break;
+      }
+      entry.qx += delta.dx;
+      entry.qy += delta.dy;
+      entry.points.push({
+        x: entry.originX + entry.qx / STROKE_QUANT_SCALE,
+        y: entry.originY + entry.qy / STROKE_QUANT_SCALE,
+      });
+    }
+    entry.updatedAt = now;
+
+    if ((frame.flags & LIVE_STROKE_FLAG_END) !== 0) {
+      entry.endedAt = now;
+      this.scheduleLiveStrokeCleanup();
+    }
+
+    this.renderer.markDirty();
   }
 
   resize(widthCss: number, heightCss: number, dpr: number): void {
@@ -540,7 +703,25 @@ export class BoardController {
     switch (state.tool) {
       case "pen": {
         const points = [worldPt];
-        this.gesture = { kind: "pen", pointerId: e.pointerId, points };
+        const liveStream: PenLiveStreamState | null =
+          this.liveStrokeEmitter !== null
+            ? {
+                strokeId: generateLiveStrokeId(),
+                originX: worldPt.x,
+                originY: worldPt.y,
+                width: state.strokeWidth,
+                color: state.strokeColor,
+                qx: 0,
+                qy: 0,
+                sentStart: false,
+                pending: [{ dx: 0, dy: 0 }],
+                flushTimer: null,
+              }
+            : null;
+        this.gesture = { kind: "pen", pointerId: e.pointerId, points, liveStream };
+        if (liveStream !== null) {
+          this.flushPenLiveStream(liveStream, false);
+        }
         this.draft = {
           kind: "stroke",
           points,
@@ -653,6 +834,9 @@ export class BoardController {
           const last = gesture.points[gesture.points.length - 1];
           if (last === undefined || Math.hypot(wp.x - last.x, wp.y - last.y) >= 0.5) {
             gesture.points.push(wp);
+            if (gesture.liveStream !== null) {
+              this.enqueuePenLivePoint(gesture.liveStream, wp);
+            }
           }
         }
         this.draft = {
@@ -736,6 +920,9 @@ export class BoardController {
         return;
       case "pen": {
         this.draft = null;
+        if (gesture.liveStream !== null) {
+          this.flushPenLiveStream(gesture.liveStream, true);
+        }
         this.commitPenStroke(gesture.points, state.strokeColor, state.strokeWidth);
         this.renderer.markDirty();
         return;
@@ -1084,6 +1271,18 @@ export class BoardController {
     const activeIds = new Set(valid.map((o) => o.id));
     this.renderer.pruneCache(activeIds);
 
+    // Replace matching remote live ephemeral strokes as soon as the committed stroke lands.
+    if (this.remoteLiveStrokes.size > 0) {
+      for (const obj of valid) {
+        if (obj.type !== "stroke" || this.knownObjectIds.has(obj.id)) {
+          continue;
+        }
+        this.clearMatchingRemoteLiveStrokes(obj);
+      }
+    }
+    this.knownObjectIds = activeIds;
+    this.pruneExpiredLiveStrokes(Date.now());
+
     this.transformOverrides.forEach((_, id) => {
       if (!activeIds.has(id)) {
         this.transformOverrides.delete(id);
@@ -1100,6 +1299,128 @@ export class BoardController {
 
     this.renderer.markDirty();
     this.onObjectsChanged?.();
+  }
+
+  private enqueuePenLivePoint(stream: PenLiveStreamState, wp: Point): void {
+    if (!Number.isFinite(wp.x) || !Number.isFinite(wp.y)) return;
+    const targetQx = Math.round((wp.x - stream.originX) * STROKE_QUANT_SCALE);
+    const targetQy = Math.round((wp.y - stream.originY) * STROKE_QUANT_SCALE);
+    let remX = targetQx - stream.qx;
+    let remY = targetQy - stream.qy;
+
+    while (remX !== 0 || remY !== 0) {
+      const stepX = Math.max(MIN_I16_STEP, Math.min(MAX_I16_STEP, remX));
+      const stepY = Math.max(MIN_I16_STEP, Math.min(MAX_I16_STEP, remY));
+      stream.pending.push({ dx: stepX, dy: stepY });
+      stream.qx += stepX;
+      stream.qy += stepY;
+      remX -= stepX;
+      remY -= stepY;
+    }
+
+    if (stream.pending.length >= MAX_LIVE_STROKE_POINTS) {
+      this.flushPenLiveStream(stream, false);
+      return;
+    }
+
+    if (stream.flushTimer === null) {
+      stream.flushTimer = setTimeout(() => {
+        stream.flushTimer = null;
+        this.flushPenLiveStream(stream, false);
+      }, LIVE_STROKE_BATCH_MS);
+    }
+  }
+
+  private flushPenLiveStream(stream: PenLiveStreamState, isEnd: boolean): void {
+    if (stream.flushTimer !== null) {
+      clearTimeout(stream.flushTimer);
+      stream.flushTimer = null;
+    }
+    const emitter = this.liveStrokeEmitter;
+    if (emitter === null) {
+      stream.pending = [];
+      return;
+    }
+
+    if (stream.pending.length === 0) {
+      if (isEnd && stream.sentStart) {
+        emitter({
+          strokeId: stream.strokeId,
+          flags: LIVE_STROKE_FLAG_END,
+          points: [],
+          style: null,
+        });
+      }
+      return;
+    }
+
+    while (stream.pending.length > 0) {
+      const chunk = stream.pending.splice(0, MAX_LIVE_STROKE_POINTS);
+      const isLastChunk = stream.pending.length === 0;
+      let flags = 0;
+      let style: LiveStrokeFrame["style"] = null;
+      if (!stream.sentStart) {
+        flags |= LIVE_STROKE_FLAG_START;
+        style = {
+          originX: stream.originX,
+          originY: stream.originY,
+          width: stream.width,
+          color: stream.color,
+        };
+        stream.sentStart = true;
+      }
+      if (isEnd && isLastChunk) {
+        flags |= LIVE_STROKE_FLAG_END;
+      }
+      emitter({
+        strokeId: stream.strokeId,
+        flags,
+        points: chunk,
+        style,
+      });
+    }
+  }
+
+  private clearMatchingRemoteLiveStrokes(obj: Extract<BoardObject, { type: "stroke" }>): void {
+    const pad = 2;
+    this.remoteLiveStrokes.forEach((entry, key) => {
+      if (
+        entry.color === obj.color &&
+        Math.abs(entry.width - obj.width) < 0.01 &&
+        entry.originX >= obj.x - pad &&
+        entry.originX <= obj.x + obj.w + pad &&
+        entry.originY >= obj.y - pad &&
+        entry.originY <= obj.y + obj.h + pad
+      ) {
+        this.remoteLiveStrokes.delete(key);
+      }
+    });
+  }
+
+  private pruneExpiredLiveStrokes(now: number): void {
+    this.remoteLiveStrokes.forEach((entry, key) => {
+      if (
+        (entry.endedAt !== null && now - entry.endedAt >= LIVE_STROKE_END_GRACE_MS) ||
+        now - entry.updatedAt >= LIVE_STROKE_STALE_MS
+      ) {
+        this.remoteLiveStrokes.delete(key);
+      }
+    });
+  }
+
+  private scheduleLiveStrokeCleanup(): void {
+    if (this.liveCleanupTimer !== null) return;
+    this.liveCleanupTimer = setTimeout(() => {
+      this.liveCleanupTimer = null;
+      const before = this.remoteLiveStrokes.size;
+      this.pruneExpiredLiveStrokes(Date.now());
+      if (this.remoteLiveStrokes.size !== before) {
+        this.renderer.markDirty();
+      }
+      if (this.remoteLiveStrokes.size > 0) {
+        this.scheduleLiveStrokeCleanup();
+      }
+    }, LIVE_STROKE_END_GRACE_MS);
   }
 
   private clearOrphanSelection(): void {
@@ -1126,6 +1447,9 @@ export class BoardController {
       });
     }
 
+    const remoteLiveStrokes =
+      this.remoteLiveStrokes.size > 0 ? this.getRemoteLiveStrokes() : undefined;
+
     return {
       objects: renderObjects,
       spatialIndex: this.spatialIndex,
@@ -1134,6 +1458,7 @@ export class BoardController {
       editingObjectId: state.editingObjectId,
       marqueeRect: this.marqueeRect,
       draft: this.draft,
+      ...(remoteLiveStrokes !== undefined ? { remoteLiveStrokes } : {}),
       showGrid: state.showGrid,
     };
   }

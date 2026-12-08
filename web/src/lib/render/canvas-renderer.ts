@@ -17,7 +17,16 @@ import {
 import { StrokePointCache, drawSmoothedStroke } from "./stroke";
 
 export const DOT_GRID_SPACING = 24;
+export const MAX_DRAWN_OBJECTS_PER_FRAME = 2_500;
+export const MAX_REMOTE_LIVE_STROKES_PER_FRAME = 64;
+export const DEFAULT_MAX_FRAME_DRAW_MS = 32;
 const HANDLE_SIZE_PX = 8;
+
+export interface RemoteLiveStrokeDraft {
+  readonly points: readonly Point[];
+  readonly color: string;
+  readonly width: number;
+}
 
 export type EphemeralDraft =
   | {
@@ -49,6 +58,9 @@ export interface RenderSceneState {
   readonly editingObjectId: string | null;
   readonly marqueeRect: Rect | null;
   readonly draft: EphemeralDraft | null;
+  readonly remoteLiveStrokes?: readonly RemoteLiveStrokeDraft[];
+  readonly maxDrawnObjectsPerFrame?: number;
+  readonly maxFrameDrawMs?: number;
   readonly showGrid: boolean;
 }
 
@@ -461,7 +473,7 @@ export class BoardRenderer {
       drawDotGrid(ctx, state.camera, this.viewportWidth, this.viewportHeight, theme.dot);
     }
 
-    // 3. Viewport cull via R-tree and draw in canonical z-order
+    // 3. Viewport cull via R-tree and draw in canonical z-order, capped per frame
     const visibleBounds = getVisibleWorldBounds(
       state.camera,
       this.viewportWidth,
@@ -470,6 +482,9 @@ export class BoardRenderer {
     );
     const visibleIds = state.spatialIndex.queryBBox(visibleBounds);
     const selectedObjects: BoardObject[] = [];
+    const maxObjects = state.maxDrawnObjectsPerFrame ?? MAX_DRAWN_OBJECTS_PER_FRAME;
+    const maxFrameMs = state.maxFrameDrawMs ?? DEFAULT_MAX_FRAME_DRAW_MS;
+    let drawnCount = 0;
 
     for (const obj of state.objects) {
       if (state.selectedIds.has(obj.id)) {
@@ -478,7 +493,27 @@ export class BoardRenderer {
       if (!visibleIds.has(obj.id)) {
         continue;
       }
+      if (drawnCount >= maxObjects) {
+        continue;
+      }
+      if (drawnCount > 0 && (drawnCount & 63) === 0 && performance.now() - start >= maxFrameMs) {
+        drawnCount = maxObjects;
+        continue;
+      }
       drawObject(ctx, obj, theme, this.strokeCache, state.editingObjectId === obj.id);
+      drawnCount += 1;
+    }
+
+    if (state.remoteLiveStrokes !== undefined && state.remoteLiveStrokes.length > 0) {
+      const limit = Math.min(state.remoteLiveStrokes.length, MAX_REMOTE_LIVE_STROKES_PER_FRAME);
+      for (let i = 0; i < limit; i += 1) {
+        const ls = state.remoteLiveStrokes[i];
+        if (ls === undefined || ls.points.length === 0) {
+          continue;
+        }
+        const displayColor = resolveCanvasDisplayColor(ls.color, theme);
+        drawSmoothedStroke(ctx, ls.points, ls.width, displayColor);
+      }
     }
 
     if (state.draft !== null) {

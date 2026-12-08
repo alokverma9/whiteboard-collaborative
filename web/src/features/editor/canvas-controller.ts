@@ -579,9 +579,9 @@ export class BoardController {
           },
           LOCAL_ORIGIN,
         );
+        state.setTool("select");
         state.setSelection(new Set([id]));
         state.setEditingObjectId(id);
-        state.setTool("select");
         return;
       }
       case "sticky": {
@@ -601,9 +601,9 @@ export class BoardController {
           },
           LOCAL_ORIGIN,
         );
+        state.setTool("select");
         state.setSelection(new Set([id]));
         state.setEditingObjectId(id);
-        state.setTool("select");
         return;
       }
       case "select": {

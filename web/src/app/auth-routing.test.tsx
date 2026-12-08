@@ -1,32 +1,31 @@
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router";
 import { describe, expect, it } from "vitest";
-import { BoardPlaceholderPage } from "../features/editor/board-placeholder-page";
+import { TooltipProvider } from "../components/ui/tooltip";
+import { BoardEditorPage } from "../features/editor/board-editor-page";
 import type { AuthSession } from "../lib/auth/auth-context";
 import { AuthProvider } from "../lib/auth/clerk-auth-provider";
-import {
-  AUTH_CONTENT,
-  EDITOR_PLACEHOLDER_CONTENT,
-  NOT_FOUND_CONTENT,
-} from "../lib/content/strings";
+import { AUTH_CONTENT, EDITOR_CONTENT, NOT_FOUND_CONTENT } from "../lib/content/strings";
 import { SignInPage } from "./auth-pages";
 import { NotFoundPage } from "./not-found-page";
 import { ProtectedRoute } from "./protected-route";
 
 function renderWithAuth(session: AuthSession, initialPath: string) {
   return render(
-    <AuthProvider sessionOverride={session}>
-      <MemoryRouter initialEntries={[initialPath]}>
-        <Routes>
-          <Route path="/sign-in/*" element={<SignInPage />} />
-          <Route element={<ProtectedRoute />}>
-            <Route path="/boards" element={<h1>Boards dashboard</h1>} />
-            <Route path="/b/:id" element={<BoardPlaceholderPage />} />
-          </Route>
-          <Route path="*" element={<NotFoundPage />} />
-        </Routes>
-      </MemoryRouter>
-    </AuthProvider>,
+    <TooltipProvider>
+      <AuthProvider sessionOverride={session}>
+        <MemoryRouter initialEntries={[initialPath]}>
+          <Routes>
+            <Route path="/sign-in/*" element={<SignInPage />} />
+            <Route element={<ProtectedRoute />}>
+              <Route path="/boards" element={<h1>Boards dashboard</h1>} />
+              <Route path="/b/:id" element={<BoardEditorPage />} />
+            </Route>
+            <Route path="*" element={<NotFoundPage />} />
+          </Routes>
+        </MemoryRouter>
+      </AuthProvider>
+    </TooltipProvider>,
   );
 }
 
@@ -86,7 +85,7 @@ describe("ProtectedRoute & auth pages", () => {
     expect(screen.getByLabelText("Loading your workspace...")).toHaveAttribute("aria-busy", "true");
   });
 
-  it("renders /b/:id placeholder for valid UUID and 404 for invalid UUID or unknown route", () => {
+  it("renders /b/:id editor for valid UUID and 404 for invalid UUID or unknown route", () => {
     const signedIn: AuthSession = {
       isConfigured: false,
       isLoaded: true,
@@ -99,9 +98,7 @@ describe("ProtectedRoute & auth pages", () => {
     };
 
     const { unmount } = renderWithAuth(signedIn, "/b/01930000-0000-7000-8000-000000000010");
-    expect(
-      screen.getByRole("heading", { name: EDITOR_PLACEHOLDER_CONTENT.heading }),
-    ).toBeInTheDocument();
+    expect(screen.getByLabelText(EDITOR_CONTENT.canvasAriaLabel)).toBeInTheDocument();
     unmount();
 
     const { unmount: unmountBadId } = renderWithAuth(signedIn, "/b/not-a-uuid");

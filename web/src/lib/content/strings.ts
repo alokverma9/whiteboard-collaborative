@@ -208,12 +208,98 @@ export const ERROR_CONTENT = {
   requestIdLabel: "Request ID",
 } as const;
 
-export const EDITOR_PLACEHOLDER_CONTENT = {
-  statusChip: "Board workspace",
-  heading: "Canvas editor arrives in Phase 07",
-  description: "This board route is wired and protected. Drawing and real-time sync come next.",
-  boardIdLabel: "Board ID",
-  backToBoards: "Go to your boards",
+export const EDITOR_CONTENT = {
+  canvasAriaLabel: "Interactive whiteboard canvas",
+  toolbarAriaLabel: "Drawing tools",
+  inspectorAriaLabel: "Object properties",
+  viewOnlyBanner: "You have view-only access to this board.",
+  viewOnlyToggleLabel: "View-only preview",
+  emptyHint: "Pick a tool and start drawing. Press ? for shortcuts.",
+  textPlaceholder: "Type something",
+  textInputLabel: "Edit canvas text",
+  zoomIn: "Zoom in (+)",
+  zoomOut: "Zoom out (-)",
+  zoomReset: "Reset zoom to 100% (0)",
+  toggleGrid: "Toggle dot grid",
+  shortcutsButton: "Keyboard shortcuts (?)",
+  undoLabel: "Undo (Ctrl+Z)",
+  redoLabel: "Redo (Ctrl+Shift+Z)",
+  tools: {
+    select: "Select (V)",
+    pen: "Pen (P)",
+    rect: "Rectangle (R)",
+    ellipse: "Ellipse (O)",
+    line: "Line (L)",
+    arrow: "Arrow (A)",
+    text: "Text (T)",
+    sticky: "Sticky note (N)",
+    hand: "Hand (Space)",
+  },
+  inspector: {
+    strokeColor: "Color",
+    fillColor: "Fill",
+    fillTransparent: "Transparent",
+    stickyColor: "Note color",
+    strokeWidth: "Stroke width",
+    fontSize: "Text size",
+    actions: "Selection actions",
+    duplicate: "Duplicate (Ctrl+D)",
+    bringForward: "Bring forward (])",
+    sendBackward: "Send backward ([)",
+    bringToFront: "Bring to front (Shift+])",
+    sendToBack: "Send to back (Shift+[)",
+    deleteSelection: "Delete (Del)",
+  },
+  announcements: {
+    toolSelected: (label: string) => `${label} tool selected.`,
+    readOnlyOn: "View-only mode enabled.",
+    readOnlyOff: "Editing mode enabled.",
+    deletedObjects: (count: number) =>
+      count === 1 ? "Deleted 1 object." : `Deleted ${String(count)} objects.`,
+    duplicatedObjects: (count: number) =>
+      count === 1 ? "Duplicated 1 object." : `Duplicated ${String(count)} objects.`,
+    zoomChanged: (pct: number) => `Zoom ${String(pct)}%.`,
+  },
+  shortcutsDialog: {
+    title: "Keyboard shortcuts",
+    description: "Navigate, draw, and arrange objects without leaving the keyboard.",
+    groups: [
+      {
+        heading: "Tools",
+        items: [
+          { keys: "V", label: "Select" },
+          { keys: "P", label: "Pen" },
+          { keys: "R", label: "Rectangle" },
+          { keys: "O", label: "Ellipse" },
+          { keys: "L", label: "Line" },
+          { keys: "A", label: "Arrow" },
+          { keys: "T", label: "Text" },
+          { keys: "N", label: "Sticky note" },
+          { keys: "Space", label: "Hold to pan (or Hand tool)" },
+        ],
+      },
+      {
+        heading: "Editing & arrange",
+        items: [
+          { keys: "Ctrl / Cmd + Z", label: "Undo" },
+          { keys: "Ctrl / Cmd + Shift + Z", label: "Redo" },
+          { keys: "Ctrl / Cmd + D", label: "Duplicate selection" },
+          { keys: "Delete / Backspace", label: "Remove selection" },
+          { keys: "[ / ]", label: "Send backward / Bring forward" },
+          { keys: "Shift + [ / ]", label: "Send to back / Bring to front" },
+        ],
+      },
+      {
+        heading: "View",
+        items: [
+          { keys: "+ / -", label: "Zoom in / out" },
+          { keys: "0", label: "Reset zoom to 100%" },
+          { keys: "Esc", label: "Cancel or clear selection" },
+          { keys: "?", label: "Show keyboard shortcuts" },
+        ],
+      },
+    ],
+  },
 } as const;
 
 export const NOT_FOUND_CONTENT = {

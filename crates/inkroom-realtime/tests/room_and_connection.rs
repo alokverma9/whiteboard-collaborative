@@ -1,0 +1,542 @@
+//! Unit & actor tests for `RoomRegistry`, `RoomActor`, `run_connection`, heartbeats,
+//! strike limits, token-bucket rate limits, backpressure, and role enforcement (`P06-04`..`P06-06`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::pin::Pin;
+use std::time::Duration;
+
+use bytes::Bytes;
+use futures_util::{Sink, Stream};
+use inkroom_core::{
+    board::Role,
+    ids::{BoardId, UserId},
+};
+use inkroom_realtime::{
+    connection::{WsMessage, run_connection},
+    protocol::{ControlCode, Frame, FrameType, encode_raw_yjs_frame},
+    queues::CloseReason,
+    room::{JoinError, PeerIdentity, RoomConfig, RoomRegistry},
+};
+use tokio::sync::mpsc;
+use yrs::{Doc, Map, Options, ReadTxn, StateVector, Transact, block::ClientID};
+
+type BoxSink = Pin<Box<dyn Sink<WsMessage, Error = std::io::Error> + Send>>;
+type BoxStream = Pin<Box<dyn Stream<Item = Result<WsMessage, std::io::Error>> + Send>>;
+
+fn memory_ws_pair() -> (
+    BoxSink,
+    BoxStream,
+    mpsc::Sender<WsMessage>,
+    mpsc::Receiver<WsMessage>,
+) {
+    let (in_tx, in_rx) = mpsc::channel::<WsMessage>(512);
+    let (out_tx, out_rx) = mpsc::channel::<WsMessage>(512);
+
+    let stream: BoxStream = Box::pin(futures_util::stream::unfold(in_rx, |mut rx| async move {
+        rx.recv().await.map(|msg| (Ok(msg), rx))
+    }));
+
+    let sink: BoxSink = Box::pin(futures_util::sink::unfold(
+        out_tx,
+        |tx, item: WsMessage| async move {
+            tx.send(item).await.map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "client receiver dropped")
+            })?;
+            Ok(tx)
+        },
+    ));
+
+    (sink, stream, in_tx, out_rx)
+}
+
+#[tokio::test]
+async fn text_frame_and_oversized_frame_close_with_expected_codes() {
+    let cfg = RoomConfig {
+        max_frame_bytes: 64,
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+
+    // 1. Text frame -> 1003
+    let sub1 = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Alice".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let (sink1, stream1, in_tx1, mut out_rx1) = memory_ws_pair();
+    let conn1 = tokio::spawn(run_connection(sink1, stream1, sub1, cfg.clone()));
+
+    in_tx1.send(WsMessage::Text).await.unwrap();
+    assert_eq!(conn1.await.unwrap(), CloseReason::UnsupportedData);
+    // Drain until Close frame
+    let mut got_1003 = false;
+    while let Some(msg) = out_rx1.recv().await {
+        if let WsMessage::Close(Some((code, _))) = msg {
+            assert_eq!(code, 1003);
+            got_1003 = true;
+            break;
+        }
+    }
+    assert!(got_1003);
+
+    // 2. Oversized binary frame -> 4413
+    let sub2 = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Bob".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let (sink2, stream2, in_tx2, mut out_rx2) = memory_ws_pair();
+    let conn2 = tokio::spawn(run_connection(sink2, stream2, sub2, cfg));
+
+    in_tx2
+        .send(WsMessage::Binary(Bytes::from(vec![0x02; 65])))
+        .await
+        .unwrap();
+    assert_eq!(conn2.await.unwrap(), CloseReason::TooLarge);
+    let mut got_4413 = false;
+    while let Some(msg) = out_rx2.recv().await {
+        if let WsMessage::Close(Some((code, _))) = msg {
+            assert_eq!(code, 4413);
+            got_4413 = true;
+            break;
+        }
+    }
+    assert!(got_4413);
+}
+
+#[tokio::test]
+async fn strike_counter_closes_connection_after_5_malformed_frames() {
+    let cfg = RoomConfig {
+        max_strikes: 5,
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+    let sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Mallory".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let (sink, stream, in_tx, _out_rx) = memory_ws_pair();
+    let conn = tokio::spawn(run_connection(sink, stream, sub, cfg));
+
+    // Send 4 invalid frames (unknown opcode 0x99) -> connection stays alive
+    for _ in 0..4 {
+        in_tx
+            .send(WsMessage::Binary(Bytes::from_static(&[0x99, 0x01])))
+            .await
+            .unwrap();
+    }
+    tokio::task::yield_now().await;
+    assert!(!conn.is_finished());
+
+    // 5th malformed frame -> ProtocolError (1002)
+    in_tx
+        .send(WsMessage::Binary(Bytes::from_static(&[0x99, 0x01])))
+        .await
+        .unwrap();
+    assert_eq!(conn.await.unwrap(), CloseReason::ProtocolError);
+}
+
+#[tokio::test]
+async fn token_bucket_rate_limit_closes_with_4429() {
+    let cfg = RoomConfig {
+        update_rate_per_sec: 5,
+        update_burst: 5,
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+    let sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Spammer".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let (sink, stream, in_tx, _out_rx) = memory_ws_pair();
+    let conn = tokio::spawn(run_connection(sink, stream, sub, cfg));
+
+    let empty_update = encode_raw_yjs_frame(FrameType::Update, &[0, 0]);
+    for _ in 0..10 {
+        if in_tx
+            .send(WsMessage::Binary(empty_update.clone()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        conn.await.unwrap(),
+        CloseReason::RateLimitedOrTooManyConnections
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn heartbeat_pings_every_20s_and_closes_after_60s_without_pong() {
+    let cfg = RoomConfig {
+        heartbeat_interval: Duration::from_secs(20),
+        heartbeat_timeout: Duration::from_secs(60),
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+    let sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Idle".to_owned(),
+                role: Role::Viewer,
+            },
+        )
+        .await
+        .unwrap();
+    let (sink, stream, in_tx, mut out_rx) = memory_ws_pair();
+    let conn = tokio::spawn(run_connection(sink, stream, sub, cfg));
+
+    // Drain initial SYNC_STEP1.
+    let _ = out_rx.recv().await.unwrap();
+
+    // Advance 21s -> room emits initial PresenceBatch (50 ms) and writer emits Ping (20 s).
+    tokio::time::advance(Duration::from_secs(21)).await;
+    let mut got_ping = false;
+    for _ in 0..4 {
+        let msg = tokio::time::timeout(Duration::from_millis(50), out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if matches!(msg, WsMessage::Ping(_)) {
+            got_ping = true;
+            break;
+        }
+    }
+    assert!(got_ping);
+
+    // Respond with Pong -> keeps connection alive past 60s from start!
+    in_tx.send(WsMessage::Pong(Bytes::new())).await.unwrap();
+    tokio::time::advance(Duration::from_secs(45)).await;
+    tokio::task::yield_now().await;
+    assert!(!conn.is_finished());
+
+    // Advance another 65s without Pong -> closes!
+    tokio::time::advance(Duration::from_secs(65)).await;
+    assert_eq!(conn.await.unwrap(), CloseReason::GoingAway);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_room_evicts_after_timeout_and_enforces_room_cap() {
+    let cfg = RoomConfig {
+        idle_timeout: Duration::from_secs(5),
+        max_connections_per_room: 2,
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg);
+    let board_id = BoardId::new_v7();
+
+    let s1 = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "U1".to_owned(),
+                role: Role::Owner,
+            },
+        )
+        .await
+        .unwrap();
+    let s2 = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "U2".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let s3 = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "U3".to_owned(),
+                role: Role::Viewer,
+            },
+        )
+        .await;
+    assert!(matches!(s3, Err(JoinError::RoomFull)));
+    assert_eq!(registry.active_rooms_count(), 1);
+
+    // Leave both peers -> room becomes idle, evicts after 5s.
+    s1.room
+        .send(inkroom_realtime::room::RoomCommand::Leave {
+            conn_id: s1.conn_id,
+        })
+        .await
+        .unwrap();
+    s2.room
+        .send(inkroom_realtime::room::RoomCommand::Leave {
+            conn_id: s2.conn_id,
+        })
+        .await
+        .unwrap();
+
+    // Let RoomActor process both Leave commands before advancing mock time.
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+
+    tokio::time::advance(Duration::from_secs(6)).await;
+    for _ in 0..5 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(registry.active_rooms_count(), 0);
+}
+
+#[tokio::test]
+async fn viewer_update_is_dropped_and_receives_control_read_only() {
+    let cfg = RoomConfig::default();
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+
+    let viewer_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Viewer".to_owned(),
+                role: Role::Viewer,
+            },
+        )
+        .await
+        .unwrap();
+    let editor_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Editor".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (vsink, vstream, v_in, mut v_out) = memory_ws_pair();
+    let (esink, estream, _e_in, mut e_out) = memory_ws_pair();
+    let _v_task = tokio::spawn(run_connection(vsink, vstream, viewer_sub, cfg.clone()));
+    let _e_task = tokio::spawn(run_connection(esink, estream, editor_sub, cfg.clone()));
+
+    // Drain initial handshake frames for viewer.
+    let _ = v_out.recv().await.unwrap(); // SYNC_STEP1
+    let _ = e_out.recv().await.unwrap(); // SYNC_STEP1
+
+    // Viewer fabricates a real Yjs update and sends it.
+    let rogue_doc = Doc::with_options(Options {
+        client_id: ClientID::new(999),
+        ..Options::default()
+    });
+    let objects = rogue_doc.get_or_insert_map("objects");
+    {
+        let mut txn = rogue_doc.transact_mut();
+        objects.insert(&mut txn, "evil", "hacked");
+    }
+    let bytes = rogue_doc
+        .transact()
+        .encode_state_as_update_v1(&StateVector::default());
+    let update_frame = encode_raw_yjs_frame(FrameType::Update, &bytes);
+    v_in.send(WsMessage::Binary(update_frame)).await.unwrap();
+
+    // Viewer must receive CONTROL read_only.
+    let mut got_read_only = false;
+    for _ in 0..5 {
+        if let Some(WsMessage::Binary(raw)) = v_out.recv().await
+            && let Ok(Frame::Control(ctrl)) = Frame::decode(&raw, cfg.max_frame_bytes)
+            && ctrl.code == ControlCode::ReadOnly
+        {
+            got_read_only = true;
+            break;
+        }
+    }
+    assert!(got_read_only);
+
+    // Editor must NOT receive any UPDATE from the viewer.
+    let maybe_editor_msg = tokio::time::timeout(Duration::from_millis(80), e_out.recv()).await;
+    if let Ok(Some(WsMessage::Binary(raw))) = maybe_editor_msg {
+        let frame = Frame::decode(&raw, cfg.max_frame_bytes).unwrap();
+        assert!(!matches!(frame, Frame::Update(_)));
+    }
+}
+
+#[tokio::test]
+async fn slow_client_is_disconnected_1013_without_stalling_fast_peer() {
+    let cfg = RoomConfig {
+        reliable_queue_cap: 4,
+        update_rate_per_sec: 10_000,
+        update_burst: 10_000,
+        ..RoomConfig::default()
+    };
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+
+    let sender_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Sender".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    let fast_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Fast".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+    // Slow peer never polls `reliable_rx` or `run_connection` (simulates stalled consumer).
+    let slow_sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Slow".to_owned(),
+                role: Role::Viewer,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (ssink, sstream, s_in, _s_out) = memory_ws_pair();
+    let (fsink, fstream, _f_in, mut f_out) = memory_ws_pair();
+    let _s_task = tokio::spawn(run_connection(ssink, sstream, sender_sub, cfg.clone()));
+    let _f_task = tokio::spawn(run_connection(fsink, fstream, fast_sub, cfg.clone()));
+
+    // Wait until fast peer's writer task is actively draining (`SYNC_STEP1`).
+    let _ = f_out.recv().await.unwrap();
+
+    let doc = Doc::with_options(Options {
+        client_id: ClientID::new(11),
+        ..Options::default()
+    });
+    let map = doc.get_or_insert_map("objects");
+
+    for idx in 0..20_u32 {
+        let prev = doc.transact().state_vector();
+        {
+            let mut txn = doc.transact_mut();
+            map.insert(&mut txn, format!("k-{idx}"), idx.to_string());
+        }
+        let diff = doc.transact().encode_diff_v1(&prev);
+        s_in.send(WsMessage::Binary(encode_raw_yjs_frame(
+            FrameType::Update,
+            &diff,
+        )))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // Slow consumer must have been triggered with Backpressure (`1013`).
+    let slow_reason = tokio::time::timeout(Duration::from_secs(2), slow_sub.disconnect.wait())
+        .await
+        .expect("slow peer disconnected promptly");
+    assert_eq!(slow_reason, CloseReason::Backpressure);
+
+    // Fast peer must receive all 20 UPDATE frames without stalling.
+    let mut updates_seen = 0_usize;
+    while updates_seen < 20 {
+        let msg = tokio::time::timeout(Duration::from_secs(2), f_out.recv())
+            .await
+            .expect("fast peer received update")
+            .unwrap();
+        if let WsMessage::Binary(raw) = msg
+            && let Ok(Frame::Update(_)) = Frame::decode(&raw, cfg.max_frame_bytes)
+        {
+            updates_seen += 1;
+        }
+    }
+    assert_eq!(updates_seen, 20);
+}
+
+#[tokio::test]
+async fn biased_select_delivers_reliable_before_lossy() {
+    let cfg = RoomConfig::default();
+    let registry = RoomRegistry::new(cfg.clone());
+    let board_id = BoardId::new_v7();
+    let sub = registry
+        .join(
+            board_id,
+            PeerIdentity {
+                user_id: UserId::new_v7(),
+                display_name: "Biased".to_owned(),
+                role: Role::Editor,
+            },
+        )
+        .await
+        .unwrap();
+
+    // Enqueue a lossy frame, and also keep reliable SYNC_STEP1 already queued from join.
+    let lossy_frame = Frame::PresenceBatch(inkroom_realtime::protocol::PresenceBatch::default())
+        .encode(cfg.max_frame_bytes)
+        .unwrap();
+    sub.lossy_queue.push_drop_oldest(lossy_frame);
+
+    let (sink, stream, in_tx, mut out_rx) = memory_ws_pair();
+    let conn = tokio::spawn(run_connection(sink, stream, sub, cfg.clone()));
+
+    let first = out_rx.recv().await.unwrap();
+    let WsMessage::Binary(bytes) = first else {
+        panic!("expected binary frame");
+    };
+    assert!(matches!(
+        Frame::decode(&bytes, cfg.max_frame_bytes).unwrap(),
+        Frame::SyncStep1(_)
+    ));
+
+    let second = out_rx.recv().await.unwrap();
+    let WsMessage::Binary(bytes2) = second else {
+        panic!("expected binary frame");
+    };
+    assert!(matches!(
+        Frame::decode(&bytes2, cfg.max_frame_bytes).unwrap(),
+        Frame::PresenceBatch(_)
+    ));
+
+    in_tx.send(WsMessage::Close(None)).await.unwrap();
+    assert_eq!(conn.await.unwrap(), CloseReason::Normal);
+}

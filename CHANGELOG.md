@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-08
+
 ### Added
 
 - Custom WebSocket sync provider (`lib/ws`) with binary protocol frame codec (`0x00..0x21`), single-use WS ticket fetching, Yjs `SYNC_STEP1`/`SYNC_STEP2`/`UPDATE` handshake, exponential backoff + jitter reconnects (fresh ticket per attempt), `online`/`offline` handling, and `CONTROL` / close-code handling.

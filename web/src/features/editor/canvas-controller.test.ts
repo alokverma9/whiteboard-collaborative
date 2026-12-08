@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as Y from "yjs";
-import { REMOTE_ORIGIN, createObject, getObjectsMap } from "../../lib/crdt";
+import {
+  LOCAL_ORIGIN,
+  REMOTE_ORIGIN,
+  createObject,
+  deleteObjects,
+  getMetaMap,
+  getObjectsMap,
+  updateObject,
+} from "../../lib/crdt";
 import { LIVE_STROKE_FLAG_END, LIVE_STROKE_FLAG_START, type LiveStrokeFrame } from "../../lib/ws";
 import { BoardController } from "./canvas-controller";
 import { useEditorStore } from "./editor-store";
@@ -403,5 +411,117 @@ describe("BoardController tools & selection", () => {
     }
 
     ctrl.dispose();
+  });
+
+  it("tracks UndoManager stacks per local origin, groups stroke/drag/text, clears redo on new edit, and handles remote delete safely", () => {
+    vi.useFakeTimers();
+    try {
+      const canvas = createCanvas();
+      const ctrl = new BoardController(canvas, { authorId: "u1" });
+      ctrl.resize(1000, 800, 1);
+
+      expect(useEditorStore.getState().canUndo).toBe(false);
+      expect(useEditorStore.getState().canRedo).toBe(false);
+
+      // Remote edits and meta map edits must never enter the local undo stack
+      createObject(
+        ctrl.doc,
+        {
+          id: "remote-1",
+          type: "rect",
+          x: 10,
+          y: 10,
+          w: 40,
+          h: 40,
+          rotation: 0,
+          createdBy: "peer",
+          fill: "transparent",
+          stroke: "#1b1c1f",
+          strokeWidth: 2,
+        },
+        REMOTE_ORIGIN,
+      );
+      ctrl.doc.transact(() => {
+        getMetaMap(ctrl.doc).set("schemaVersion", 1);
+      }, LOCAL_ORIGIN);
+      expect(ctrl.undoManager.canUndo()).toBe(false);
+      expect(useEditorStore.getState().canUndo).toBe(false);
+
+      // Pen stroke commit = single undo step
+      useEditorStore.getState().setTool("pen");
+      ctrl.handlePointerDown(pointerEvent("down", 100, 100));
+      ctrl.handlePointerMove(pointerEvent("move", 120, 110));
+      ctrl.handlePointerMove(pointerEvent("move", 150, 130));
+      ctrl.handlePointerUp(pointerEvent("up", 150, 130));
+      expect(ctrl.getObjects()).toHaveLength(2);
+      expect(useEditorStore.getState().canUndo).toBe(true);
+
+      // Drag move on local rect = single undo step regardless of move count
+      useEditorStore.getState().setTool("rect");
+      ctrl.handlePointerDown(pointerEvent("down", 200, 200));
+      ctrl.handlePointerMove(pointerEvent("move", 280, 260));
+      ctrl.handlePointerUp(pointerEvent("up", 280, 260));
+      const localRect = ctrl.getObjects().find((o) => o.type === "rect" && o.id !== "remote-1");
+      expect(localRect).toBeDefined();
+      if (!localRect) return;
+
+      useEditorStore.getState().setTool("select");
+      ctrl.handlePointerDown(pointerEvent("down", 240, 200));
+      ctrl.handlePointerMove(pointerEvent("move", 260, 215));
+      ctrl.handlePointerMove(pointerEvent("move", 290, 240));
+      ctrl.handlePointerUp(pointerEvent("up", 290, 240));
+      expect(ctrl.getObjectById(localRect.id)?.x).toBe(250);
+
+      // Undo reverts the entire drag in one step; redo restores it; new edit clears redo stack
+      expect(ctrl.undo()).toBe(true);
+      expect(ctrl.getObjectById(localRect.id)?.x).toBe(200);
+      expect(useEditorStore.getState().canRedo).toBe(true);
+
+      ctrl.applyColorToSelection("#e5484d");
+      expect(useEditorStore.getState().canRedo).toBe(false);
+      expect(ctrl.redo()).toBe(false);
+
+      // Remote deletes localRect -> local undo of color change & creation are no-ops without errors
+      deleteObjects(ctrl.doc, [localRect.id], REMOTE_ORIGIN);
+      expect(ctrl.getObjectById(localRect.id)).toBeNull();
+      expect(() => ctrl.undo()).not.toThrow();
+      expect(ctrl.getObjectById(localRect.id)).toBeNull();
+      expect(() => ctrl.undo()).not.toThrow();
+      expect(ctrl.getObjectById(localRect.id)).toBeNull();
+
+      // Rapid text edits within captureTimeout group into one undo step; finishTextEditing closes group
+      useEditorStore.getState().setTool("sticky");
+      ctrl.handlePointerDown(pointerEvent("down", 400, 300));
+      const sticky = ctrl.getObjects().find((o) => o.type === "sticky");
+      expect(sticky).toBeDefined();
+      if (!sticky) return;
+      vi.advanceTimersByTime(500);
+      ctrl.updateTextContent(sticky.id, "H");
+      vi.advanceTimersByTime(50);
+      ctrl.updateTextContent(sticky.id, "He");
+      vi.advanceTimersByTime(50);
+      ctrl.updateTextContent(sticky.id, "Hello");
+      ctrl.finishTextEditing(sticky.id, "Hello");
+
+      expect(ctrl.undo()).toBe(true);
+      const afterTextUndo = ctrl.getObjectById(sticky.id);
+      expect(afterTextUndo?.type).toBe("sticky");
+      if (afterTextUndo?.type === "sticky") {
+        expect(afterTextUndo.text).toBe("");
+      }
+
+      // Remote-1 was never touched by any local undo
+      expect(ctrl.getObjectById("remote-1")).not.toBeNull();
+
+      // Local update + remote delete on a surviving object also never resurrects it
+      updateObject(ctrl.doc, "remote-1", { x: 75 }, LOCAL_ORIGIN);
+      deleteObjects(ctrl.doc, ["remote-1"], REMOTE_ORIGIN);
+      expect(() => ctrl.undo()).not.toThrow();
+      expect(ctrl.getObjectById("remote-1")).toBeNull();
+
+      ctrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

@@ -984,4 +984,104 @@ test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
       await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
     }
   });
+
+  test("Scenario 4: A undo never reverts B's changes and redo restores only A's change", async ({
+    browser,
+  }) => {
+    const boardId = await createSharedBoard("E2E Collab Undo Isolation");
+    const peerA = await openUserContext(browser, harness, {
+      id: userAId,
+      name: "Alice",
+      jwt: jwtA,
+    });
+    const peerB = await openUserContext(browser, harness, { id: userBId, name: "Bob", jwt: jwtB });
+
+    try {
+      await Promise.all([peerA.page.goto(`/b/${boardId}`), peerB.page.goto(`/b/${boardId}`)]);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+      await expect(peerB.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+
+      const canvasA = peerA.page.getByLabel("Interactive whiteboard canvas");
+      const box = await canvasA.boundingBox();
+      expect(box).not.toBeNull();
+      if (box === null) return;
+      const cx = box.x + box.width / 2;
+      const cy = box.y + box.height / 2;
+
+      const undoBtnA = peerA.page.getByRole("button", { name: "Undo (Ctrl+Z)" });
+      const redoBtnA = peerA.page.getByRole("button", { name: "Redo (Ctrl+Shift+Z)" });
+      await expect(undoBtnA).toBeDisabled();
+      await expect(redoBtnA).toBeDisabled();
+
+      // Alice draws Rect A1 on the left
+      await peerA.page.keyboard.press("r");
+      await peerA.page.mouse.move(cx - 180, cy - 50);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx - 80, cy + 50, { steps: 4 });
+      await peerA.page.mouse.up();
+      await expect(undoBtnA).toBeEnabled();
+
+      // Bob draws Rect B1 on the right
+      await peerB.page.keyboard.press("r");
+      await peerB.page.mouse.move(cx + 80, cy - 50);
+      await peerB.page.mouse.down();
+      await peerB.page.mouse.move(cx + 180, cy + 50, { steps: 4 });
+      await peerB.page.mouse.up();
+
+      // Wait until Alice receives Bob's Rect B1
+      await peerA.page.keyboard.press("v");
+      await expect(async () => {
+        await peerA.page.mouse.click(cx + 130, cy - 50);
+        await expect(peerA.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible({
+          timeout: 300,
+        });
+      }).toPass({ timeout: 4000 });
+      await peerA.page.keyboard.press("Escape");
+
+      // Alice draws Rect A2 below A1, then undoes twice -> both A2 and A1 revert, B1 stays
+      await peerA.page.keyboard.press("r");
+      await peerA.page.mouse.move(cx - 180, cy + 80);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx - 80, cy + 160, { steps: 4 });
+      await peerA.page.mouse.up();
+
+      await peerA.page.keyboard.press("Control+z");
+      await peerA.page.keyboard.press("Control+z");
+      await expect(undoBtnA).toBeDisabled();
+      await expect(redoBtnA).toBeEnabled();
+
+      // Verify Alice's Rect A1 is gone while Bob's Rect B1 is still present on both peers
+      await peerA.page.keyboard.press("v");
+      await peerA.page.mouse.click(cx - 130, cy - 50);
+      await expect(peerA.page.getByRole("button", { name: "Delete (Del)" })).toBeHidden();
+
+      await peerA.page.mouse.click(cx + 130, cy - 50);
+      await expect(peerA.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible();
+      await peerA.page.keyboard.press("Escape");
+
+      // Alice redoes once -> Rect A1 is restored, canvases converge
+      await redoBtnA.click();
+      await expect(undoBtnA).toBeEnabled();
+
+      await expect(async () => {
+        await peerB.page.keyboard.press("v");
+        await peerB.page.mouse.click(cx - 130, cy - 50);
+        await expect(peerB.page.getByRole("button", { name: "Delete (Del)" })).toBeVisible({
+          timeout: 300,
+        });
+      }).toPass({ timeout: 4000 });
+      await peerB.page.keyboard.press("Escape");
+
+      await expect(async () => {
+        const snapA = await getCanvasSnapshot(peerA.page);
+        const snapB = await getCanvasSnapshot(peerB.page);
+        expect(snapA.length).toBeGreaterThan(100);
+        expect(snapA).toBe(snapB);
+      }).toPass({ timeout: 8000 });
+    } finally {
+      await peerA.context.close();
+      await peerB.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
+    }
+  });
 });

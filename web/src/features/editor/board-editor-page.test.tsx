@@ -88,6 +88,12 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     expect(
       screen.queryByRole("button", { name: EDITOR_CONTENT.tools.pen }),
     ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: EDITOR_CONTENT.undoLabel }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: EDITOR_CONTENT.redoLabel }),
+    ).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: EDITOR_CONTENT.tools.hand })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: EDITOR_CONTENT.tools.select })).toBeInTheDocument();
   });
@@ -315,6 +321,9 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     });
     expect(ctrlRef.current?.getObjects().map((o) => o.id)).toEqual(["remote-shape"]);
 
+    expect(screen.getByRole("button", { name: EDITOR_CONTENT.undoLabel })).toBeDisabled();
+    expect(screen.getByRole("button", { name: EDITOR_CONTENT.redoLabel })).toBeDisabled();
+
     // Local edit -> batched out, and Ctrl+Z reverts only local edit while preserving remote-shape
     fireEvent.keyDown(window, { key: "r" });
     const canvas = screen.getByLabelText(EDITOR_CONTENT.canvasAriaLabel);
@@ -323,6 +332,8 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     fireEvent.pointerUp(canvas, { clientX: 280, clientY: 260, button: 0, pointerId: 1 });
 
     expect(ctrlRef.current?.getObjects()).toHaveLength(2);
+    expect(screen.getByRole("button", { name: EDITOR_CONTENT.undoLabel })).toBeEnabled();
+    expect(screen.getByRole("button", { name: EDITOR_CONTENT.redoLabel })).toBeDisabled();
     await waitFor(() => {
       const sentTypes = activeSocket?.sent.map((b) => decodeFrame(b)?.type) ?? [];
       expect(sentTypes).toContain(FrameType.Update);
@@ -330,6 +341,12 @@ describe("BoardEditorPage chrome & shortcuts", () => {
 
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
     expect(ctrlRef.current?.getObjects().map((o) => o.id)).toEqual(["remote-shape"]);
+    expect(screen.getByRole("button", { name: EDITOR_CONTENT.undoLabel })).toBeDisabled();
+    expect(screen.getByRole("button", { name: EDITOR_CONTENT.redoLabel })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: EDITOR_CONTENT.redoLabel }));
+    expect(ctrlRef.current?.getObjects()).toHaveLength(2);
+    expect(screen.getByRole("button", { name: EDITOR_CONTENT.redoLabel })).toBeDisabled();
   });
 
   it("renders presence AvatarStack, announces joins/leaves in live region, and sends throttled PRESENCE_LOCAL", async () => {
@@ -662,6 +679,12 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     });
     expect(
       screen.queryByRole("button", { name: EDITOR_CONTENT.tools.pen }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: EDITOR_CONTENT.undoLabel }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: EDITOR_CONTENT.redoLabel }),
     ).not.toBeInTheDocument();
 
     // Server revokes user with 4403

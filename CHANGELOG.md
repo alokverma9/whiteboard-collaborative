@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-08
+
+### Added
+
+- Per-board `y-indexeddb` offline persistence (`openBoardOfflinePersistence`) loading local state before opening the WebSocket, with bounded LRU cache cap (`20` boards / `50 MiB`) and automatic eviction of old boards (`P12-01`).
+- Offline status banner (`You're offline. Changes are saved on this device and will sync when you reconnect.`), queueless state-vector resync on reconnect, and `Back online. Your changes are synced.` toast (`P12-02`).
+- Revoked-while-offline persistent banner with `Download local copy` JSON snapshot export (`buildLocalBoardSnapshot` / `downloadLocalBoardSnapshot`) (`P12-03`).
+- Throttled local `Y.Doc` size and object-count watch warning when a board exceeds its plan cap (`P12-04`).
+- Unit tests (`offline-persistence.test.ts`, `board-editor-page.test.tsx`) and Playwright E2E Scenarios 3 & 3b (offline union + same-shape conflict convergence, and 1,000-object / ~950 KiB batch resync ≤ 500 ms localhost) (`P12-05`).
+
+## [0.6.0] - 2026-12-08
+
 ### Added
 
 - Live ACL enforcement via `RoomCommand::MemberChanged` and `RoomRegistry::member_changed` in `inkroom-realtime`, wired into `PUT /boards/{id}/members/{userId}`, `DELETE /boards/{id}/members/{userId}`, and `POST /share-links/redeem` in `inkroom-server`, plus role re-verification during WebSocket upgrade (`P11-01`).

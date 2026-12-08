@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-08
+
 ### Added
 
 - Coalesced per-room presence (`RoomPresence`) in `inkroom-realtime` emitting 20 Hz `0x11 PRESENCE_BATCH` frames (`cursors`, `joins`, `leaves`, late-joiner snapshots, and `hash(userId) % 8` colors from `DESIGN_SYSTEM.md`) exclusively over the drop-oldest lossy queue without persistence (`P10-01`, `D-005`).

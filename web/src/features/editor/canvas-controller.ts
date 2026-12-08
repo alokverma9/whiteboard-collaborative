@@ -219,6 +219,7 @@ export class BoardController {
   private marqueeRect: Rect | null = null;
   private viewportWidth = 0;
   private viewportHeight = 0;
+  private lastRejectedCount = 0;
   private disposed = false;
 
   private readonly handleDocUpdate = (): void => {
@@ -241,7 +242,7 @@ export class BoardController {
       this.onObjectsChanged = options.onObjectsChanged;
     }
 
-    this.doc = createBoardDoc();
+    this.doc = createBoardDoc({ initializeMeta: false });
     this.undoManager = new Y.UndoManager(getObjectsMap(this.doc), {
       trackedOrigins: new Set([LOCAL_ORIGIN]),
       captureTimeout: 400,
@@ -286,6 +287,10 @@ export class BoardController {
 
   getObjectById(id: string): BoardObject | null {
     return this.objects.find((obj) => obj.id === id) ?? null;
+  }
+
+  getLastRejectedCount(): number {
+    return this.lastRejectedCount;
   }
 
   undo(): boolean {
@@ -1072,15 +1077,26 @@ export class BoardController {
   }
 
   private syncObjectsFromDoc(): void {
-    const { valid } = readAllObjects(this.doc);
+    const { valid, rejectedCount } = readAllObjects(this.doc);
+    this.lastRejectedCount = rejectedCount;
     this.objects = valid;
     this.spatialIndex.rebuild(valid);
     const activeIds = new Set(valid.map((o) => o.id));
     this.renderer.pruneCache(activeIds);
 
+    this.transformOverrides.forEach((_, id) => {
+      if (!activeIds.has(id)) {
+        this.transformOverrides.delete(id);
+      }
+    });
+
     const state = useEditorStore.getState();
     state.setObjectCount(valid.length);
     state.setHistoryFlags(this.undoManager.canUndo(), this.undoManager.canRedo());
+    if (state.editingObjectId !== null && !activeIds.has(state.editingObjectId)) {
+      state.setEditingObjectId(null);
+    }
+    this.clearOrphanSelection();
 
     this.renderer.markDirty();
     this.onObjectsChanged?.();

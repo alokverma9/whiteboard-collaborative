@@ -204,6 +204,11 @@ export const ERROR_CONTENT = {
   sessionExpired: "Your session expired. Sign in again to continue.",
   linkInvalid: "This link is invalid, expired or has been revoked.",
   rateLimited: "Too many requests. Wait a moment and try again.",
+  removedFromBoard:
+    "You no longer have access to this board. Your local copy stays on this device until you close it.",
+  serverRestarting: "Reconnecting… the server is restarting.",
+  objectLimitReached:
+    "This board has reached its object limit. Delete some objects or upgrade to keep drawing.",
   detailsToggle: "Details",
   requestIdLabel: "Request ID",
 } as const;
@@ -214,6 +219,13 @@ export const EDITOR_CONTENT = {
   inspectorAriaLabel: "Object properties",
   viewOnlyBanner: "You have view-only access to this board.",
   viewOnlyToggleLabel: "View-only preview",
+  statusChip: {
+    ariaLabel: "Sync status",
+    connected: "Connected",
+    syncing: "Syncing",
+    reconnecting: "Reconnecting…",
+    offline: "Offline",
+  },
   emptyHint: "Pick a tool and start drawing. Press ? for shortcuts.",
   textPlaceholder: "Type something",
   textInputLabel: "Edit canvas text",

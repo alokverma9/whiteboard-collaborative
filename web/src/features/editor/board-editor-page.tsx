@@ -3,11 +3,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router";
 import { z } from "zod";
 import { NotFoundPage } from "../../app/not-found-page";
+import { ErrorBanner } from "../../components/error-banner";
+import { useOptionalToast } from "../../components/ui/toast-context";
 import { Tooltip } from "../../components/ui/tooltip";
+import { useOptionalApi } from "../../lib/api/api-context";
+import { ApiError } from "../../lib/api/client";
 import { useAuthSession } from "../../lib/auth/auth-context";
-import { EDITOR_CONTENT } from "../../lib/content/strings";
+import { EDITOR_CONTENT, ERROR_CONTENT } from "../../lib/content/strings";
 import type { BoardObject, StickyObject, TextObject, ZOrderDirection } from "../../lib/crdt";
+import { BoardWsProvider, type ConnectionStatus, type WebSocketLike } from "../../lib/ws";
 import { BoardController } from "./canvas-controller";
+import { ConnectionStatusChip } from "./connection-status-chip";
 import { useEditorStore, type ToolId } from "./editor-store";
 import { EditorToolbar } from "./editor-toolbar";
 import { ShortcutsDialog } from "./shortcuts-dialog";
@@ -39,21 +45,38 @@ const TOOL_KEY_MAP: Readonly<Record<string, { readonly id: ToolId; readonly labe
 export interface BoardEditorPageProps {
   readonly readOnly?: boolean;
   readonly onControllerReady?: (controller: BoardController) => void;
+  readonly createWebSocket?: (url: string) => WebSocketLike;
 }
 
-export function BoardEditorPage({ readOnly, onControllerReady }: BoardEditorPageProps = {}) {
+export function BoardEditorPage({
+  readOnly,
+  onControllerReady,
+  createWebSocket,
+}: BoardEditorPageProps = {}) {
   const { id } = useParams();
   const parsedId = BoardIdParamSchema.safeParse(id);
   const { userId } = useAuthSession();
+  const apiClient = useOptionalApi();
+  const toast = useOptionalToast();
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const controllerRef = useRef<BoardController | null>(null);
+  const providerRef = useRef<BoardWsProvider | null>(null);
+  const toastRef = useRef(toast);
+
+  useEffect(() => {
+    toastRef.current = toast;
+  }, [toast]);
+
   const [selectedObjects, setSelectedObjects] = useState<readonly BoardObject[]>([]);
   const [editingObject, setEditingObject] = useState<TextObject | StickyObject | null>(null);
   const [localReadOnlyPreview, setLocalReadOnlyPreview] = useState(false);
+  const [serverReadOnly, setServerReadOnly] = useState(false);
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus | null>(null);
+  const [fatalBoardError, setFatalBoardError] = useState<unknown>(null);
 
-  const effectiveReadOnly = readOnly ?? localReadOnlyPreview;
+  const effectiveReadOnly = readOnly ?? (serverReadOnly || localReadOnlyPreview);
 
   const tool = useEditorStore((s) => s.tool);
   const camera = useEditorStore((s) => s.camera);
@@ -63,9 +86,10 @@ export function BoardEditorPage({ readOnly, onControllerReady }: BoardEditorPage
   const shortcutsOpen = useEditorStore((s) => s.shortcutsOpen);
   const liveAnnouncement = useEditorStore((s) => s.liveAnnouncement);
 
-  // Sync prop-driven read-only state into Zustand store
+  // Sync prop/role-driven read-only state into Zustand store and WS provider
   useEffect(() => {
     useEditorStore.getState().setReadOnly(effectiveReadOnly);
+    providerRef.current?.setReadOnly(effectiveReadOnly);
     controllerRef.current?.markDirty();
   }, [effectiveReadOnly]);
 
@@ -74,12 +98,15 @@ export function BoardEditorPage({ readOnly, onControllerReady }: BoardEditorPage
     if (!parsedId.success) {
       return;
     }
+    const boardId = parsedId.data;
     const canvas = canvasRef.current;
     const container = containerRef.current;
     if (canvas === null || container === null) {
       return;
     }
 
+    setServerReadOnly(false);
+    setFatalBoardError(null);
     useEditorStore.getState().resetForBoard(readOnly ?? false);
     let controller: BoardController | null = null;
     const syncUiOverlays = () => {
@@ -168,7 +195,92 @@ export function BoardEditorPage({ readOnly, onControllerReady }: BoardEditorPage
     canvas.addEventListener("dblclick", onDoubleClick);
     canvas.addEventListener("wheel", onWheel, { passive: false });
 
+    let provider: BoardWsProvider | null = null;
+    const metaAbort = new AbortController();
+
+    if (apiClient !== null) {
+      const syncBoardRole = async () => {
+        try {
+          const board = await apiClient.getBoard(boardId, metaAbort.signal);
+          if (metaAbort.signal.aborted) return;
+          const isViewer = board.myRole === "viewer";
+          setServerReadOnly(isViewer);
+          provider?.setReadOnly(Boolean(readOnly) || isViewer);
+        } catch (err) {
+          if (metaAbort.signal.aborted) return;
+          if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+            provider?.disconnect();
+            setFatalBoardError(err);
+          } else if (err instanceof ApiError && err.status === 401) {
+            provider?.disconnect();
+            setFatalBoardError(err);
+          }
+        }
+      };
+
+      provider = new BoardWsProvider({
+        boardId,
+        doc: controller.doc,
+        fetchTicket: (idParam, signal) => apiClient.createWsTicket(idParam, signal),
+        readOnly: Boolean(readOnly),
+        ...(createWebSocket !== undefined ? { createWebSocket } : {}),
+        onStatusChange: (status) => {
+          setConnectionStatus(status);
+        },
+        onControl: (msg) => {
+          if (msg.code === "read_only") {
+            setServerReadOnly(true);
+            provider?.setReadOnly(true);
+            toastRef.current?.pushToast({ title: EDITOR_CONTENT.viewOnlyBanner });
+          } else if (msg.code === "role_changed") {
+            void syncBoardRole();
+          } else if (msg.code === "limit_reached") {
+            toastRef.current?.pushToast({
+              title: ERROR_CONTENT.objectLimitReached,
+              variant: "error",
+            });
+          } else {
+            toastRef.current?.pushToast({ title: ERROR_CONTENT.serverRestarting });
+          }
+        },
+        onFatalError: (reason) => {
+          if (reason === "forbidden") {
+            setServerReadOnly(true);
+            provider?.setReadOnly(true);
+            toastRef.current?.pushToast({
+              title: ERROR_CONTENT.removedFromBoard,
+              variant: "error",
+            });
+          } else if (reason === "not_found") {
+            setFatalBoardError(
+              new ApiError({
+                status: 404,
+                code: "not_found",
+                detail: ERROR_CONTENT.notFound,
+              }),
+            );
+          } else {
+            setFatalBoardError(
+              new ApiError({
+                status: 401,
+                code: "unauthenticated",
+                detail: ERROR_CONTENT.sessionExpired,
+              }),
+            );
+          }
+        },
+      });
+      providerRef.current = provider;
+      setConnectionStatus(provider.getStatus());
+      provider.connect();
+      void syncBoardRole();
+    }
+
     return () => {
+      metaAbort.abort();
+      provider?.dispose();
+      providerRef.current = null;
+      setConnectionStatus(null);
       unsubscribeStore();
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointermove", onPointerMove);
@@ -182,7 +294,15 @@ export function BoardEditorPage({ readOnly, onControllerReady }: BoardEditorPage
       controller.dispose();
       controllerRef.current = null;
     };
-  }, [parsedId.success, parsedId.data, userId, onControllerReady, readOnly]);
+  }, [
+    parsedId.success,
+    parsedId.data,
+    userId,
+    onControllerReady,
+    readOnly,
+    apiClient,
+    createWebSocket,
+  ]);
 
   // Global keyboard shortcuts for tools, zoom, selection, and undo/redo
   useEffect(() => {
@@ -387,6 +507,14 @@ export function BoardEditorPage({ readOnly, onControllerReady }: BoardEditorPage
     return <NotFoundPage />;
   }
 
+  if (fatalBoardError !== null) {
+    return (
+      <div className="mx-auto max-w-lg px-4 py-12">
+        <ErrorBanner error={fatalBoardError} />
+      </div>
+    );
+  }
+
   const zoomPercent = Math.round(camera.zoom * 100);
   const cursorClass =
     spacePanActive || tool === "hand"
@@ -446,7 +574,13 @@ export function BoardEditorPage({ readOnly, onControllerReady }: BoardEditorPage
       </div>
 
       <div className="pointer-events-auto absolute top-3 right-3 z-10 flex items-center gap-1 rounded-lg border border-hairline bg-surface-1 p-1 shadow-[var(--menu-shadow)]">
-        {readOnly === undefined && (
+        {connectionStatus !== null && (
+          <div className="px-1">
+            <ConnectionStatusChip status={connectionStatus} />
+          </div>
+        )}
+
+        {readOnly === undefined && !serverReadOnly && (
           <Tooltip content={EDITOR_CONTENT.viewOnlyToggleLabel}>
             <button
               type="button"

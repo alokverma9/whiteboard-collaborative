@@ -7,6 +7,7 @@
 
 pub mod auth;
 pub mod authz;
+pub mod billing;
 pub mod boards;
 pub mod config;
 pub mod error;
@@ -19,5 +20,6 @@ pub mod share_links;
 pub mod telemetry;
 pub mod validation;
 pub mod versions;
+pub mod workspaces;
 pub mod ws_gateway;
 pub mod ws_tickets;

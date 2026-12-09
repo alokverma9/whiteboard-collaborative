@@ -35,6 +35,9 @@ use tower_http::{
 
 use crate::{
     auth::{AuthUser, JwksClient, JwksConfig, JwtValidator},
+    billing::{
+        StripeRuntimeConfig, create_checkout_session, create_portal_session, handle_stripe_webhook,
+    },
     boards::{create_board, delete_board, get_board, list_boards, patch_board},
     config::Config,
     error::{
@@ -49,6 +52,10 @@ use crate::{
     },
     telemetry::{SafeMakeRequestId, X_REQUEST_ID, redact_uri, sensitive_header_list},
     versions::{create_version, get_version_snapshot, list_versions, restore_version},
+    workspaces::{
+        create_workspace, delete_workspace_member, get_workspace, list_audit_log, list_workspaces,
+        put_workspace_member,
+    },
     ws_gateway::{IpConnectionTracker, ws_router},
     ws_tickets::{WsTicketService, issue_ws_ticket},
 };
@@ -70,6 +77,7 @@ pub struct AppState {
     rooms: Arc<RoomRegistry>,
     ip_tracker: Arc<IpConnectionTracker>,
     export_semaphore: Arc<tokio::sync::Semaphore>,
+    stripe: StripeRuntimeConfig,
 }
 
 impl AppState {
@@ -92,6 +100,7 @@ impl AppState {
             rooms: RoomRegistry::with_persistence(RoomConfig::default(), persistence),
             ip_tracker: IpConnectionTracker::new(20),
             export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
+            stripe: StripeRuntimeConfig::default(),
         }
     }
 
@@ -124,6 +133,7 @@ impl AppState {
             rooms,
             ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
             export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
+            stripe: stripe_runtime_from_config(config),
         }
     }
 
@@ -184,6 +194,18 @@ impl AppState {
     pub fn with_export_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
         self.export_semaphore = semaphore;
         self
+    }
+
+    /// Override the Stripe runtime configuration (used in integration tests with `wiremock`).
+    #[must_use]
+    pub fn with_stripe_config(mut self, stripe: StripeRuntimeConfig) -> Self {
+        self.stripe = stripe;
+        self
+    }
+
+    /// Return the Stripe runtime configuration.
+    pub fn stripe(&self) -> &StripeRuntimeConfig {
+        &self.stripe
     }
 
     /// Return the export concurrency semaphore.
@@ -278,7 +300,18 @@ impl AppState {
             rooms,
             ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
             export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
+            stripe: stripe_runtime_from_config(config),
         }
+    }
+}
+
+fn stripe_runtime_from_config(config: &Config) -> StripeRuntimeConfig {
+    StripeRuntimeConfig {
+        secret_key: config.stripe_secret_key.clone(),
+        webhook_secret: config.stripe_webhook_secret.clone(),
+        price_pro: config.stripe_price_pro.clone(),
+        price_team: config.stripe_price_team.clone(),
+        ..StripeRuntimeConfig::default()
     }
 }
 
@@ -432,6 +465,25 @@ fn build_api_router(state: AppState) -> Router {
             post(restore_version),
         )
         .route("/api/v1/boards/{id}/exports", post(export_board))
+        .route(
+            "/api/v1/workspaces",
+            get(list_workspaces).post(create_workspace),
+        )
+        .route("/api/v1/workspaces/{id}", get(get_workspace))
+        .route(
+            "/api/v1/workspaces/{id}/members/{userId}",
+            put(put_workspace_member).delete(delete_workspace_member),
+        )
+        .route("/api/v1/workspaces/{id}/audit-log", get(list_audit_log))
+        .route(
+            "/api/v1/billing/checkout-session",
+            post(create_checkout_session),
+        )
+        .route(
+            "/api/v1/billing/portal-session",
+            post(create_portal_session),
+        )
+        .route("/api/v1/webhooks/stripe", post(handle_stripe_webhook))
         .with_state(state)
 }
 

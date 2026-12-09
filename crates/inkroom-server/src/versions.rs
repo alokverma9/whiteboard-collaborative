@@ -16,10 +16,11 @@ use inkroom_realtime::persistence::{
     count_doc_objects, encode_doc_v2, merge_v1_updates_to_v2, v2_snapshot_to_v1,
 };
 use inkroom_store::{
-    BlobStore, BoardUpdatesRepo, BoardVersion, BoardVersionRepo, CreateBoardVersion, PgPool,
-    StoreError,
+    AuditLogRepo, BlobStore, BoardUpdatesRepo, BoardVersion, BoardVersionRepo, CreateBoardVersion,
+    PgPool, StoreError,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use time::{Duration as TimeDuration, OffsetDateTime};
 
 use crate::{
@@ -154,6 +155,20 @@ pub async fn create_version(
     )
     .await?;
 
+    if let Some(ws_id) = auth.board.workspace_id
+        && let Err(err) = AuditLogRepo::record(
+            pool,
+            Some(user.user.id),
+            Some(ws_id),
+            Some(board_id),
+            "version.created",
+            json!({ "versionId": version.id }),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, "failed to write version.created audit log");
+    }
+
     Ok((StatusCode::CREATED, Json(VersionResponse::from(version))))
 }
 
@@ -253,7 +268,15 @@ pub async fn restore_version(
     )
     .await?;
 
-    record_version_restored_audit(board_id, version.id, pre_restore_version.id, user.user.id);
+    record_version_restored_audit(
+        pool,
+        auth.board.workspace_id,
+        board_id,
+        version.id,
+        pre_restore_version.id,
+        user.user.id,
+    )
+    .await;
 
     Ok((
         StatusCode::ACCEPTED,
@@ -264,14 +287,31 @@ pub async fn restore_version(
     ))
 }
 
-/// Audit hook point for `version.restored` (`P14-04`).
-fn record_version_restored_audit(
+/// Persist `version.restored` audit event (`P14-04`, `P17-02`).
+async fn record_version_restored_audit(
+    pool: &PgPool,
+    workspace_id: Option<inkroom_core::ids::WorkspaceId>,
     board_id: BoardId,
     restored_version_id: VersionId,
     pre_restore_version_id: VersionId,
     actor_id: UserId,
 ) {
-    // TODO(P17): persist `version.restored` event to `audit_log`.
+    if let Some(ws_id) = workspace_id
+        && let Err(err) = AuditLogRepo::record(
+            pool,
+            Some(actor_id),
+            Some(ws_id),
+            Some(board_id),
+            "version.restored",
+            json!({
+                "restoredVersionId": restored_version_id,
+                "preRestoreVersionId": pre_restore_version_id,
+            }),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, "failed to write version.restored audit log");
+    }
     tracing::info!(
         audit_action = "version.restored",
         %board_id,

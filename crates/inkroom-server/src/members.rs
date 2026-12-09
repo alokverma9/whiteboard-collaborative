@@ -9,8 +9,9 @@ use inkroom_core::{
     board::{Action, CollaboratorRole, Role, can, can_remove_member},
     ids::{BoardId, UserId},
 };
-use inkroom_store::{BoardMemberProfile, MemberRepo, RemoveMemberOutcome, UserRepo};
+use inkroom_store::{AuditLogRepo, BoardMemberProfile, MemberRepo, RemoveMemberOutcome, UserRepo};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::{
     auth::AuthUser,
@@ -103,6 +104,20 @@ pub async fn put_member(
         .member_changed(board_id, target_user_id, Some(member.role))
         .await;
 
+    if let Some(ws_id) = authz.board.workspace_id
+        && let Err(err) = AuditLogRepo::record(
+            pool,
+            Some(auth_user.user.id),
+            Some(ws_id),
+            Some(board_id),
+            "board.member_updated",
+            json!({ "targetUserId": target_user_id, "role": member.role }),
+        )
+        .await
+    {
+        tracing::warn!(error = %err, "failed to write board.member_updated audit log");
+    }
+
     let user = UserRepo::find_by_id(pool, member.user_id)
         .await
         .map_err(map_store_error)?
@@ -160,6 +175,19 @@ pub async fn delete_member(
                 .rooms()
                 .member_changed(board_id, target_user_id, None)
                 .await;
+            if let Some(ws_id) = authz.board.workspace_id
+                && let Err(err) = AuditLogRepo::record(
+                    pool,
+                    Some(auth_user.user.id),
+                    Some(ws_id),
+                    Some(board_id),
+                    "board.member_removed",
+                    json!({ "targetUserId": target_user_id }),
+                )
+                .await
+            {
+                tracing::warn!(error = %err, "failed to write board.member_removed audit log");
+            }
             Ok(StatusCode::NO_CONTENT)
         }
         RemoveMemberOutcome::NotFound => Err(AppError::not_found("Board member not found.")),

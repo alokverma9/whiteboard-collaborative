@@ -12,6 +12,7 @@ use inkroom_core::{
     board::{Action, Role},
     ids::{BoardId, UserId},
 };
+use inkroom_store::BoardRepo;
 use moka::future::Cache;
 use rand::RngExt;
 use serde::Serialize;
@@ -177,6 +178,10 @@ pub async fn issue_ws_ticket(
 
     let bound_origin = extract_and_validate_optional_origin(&headers, state.allowed_origins())?;
     let authz = authorize(pool, auth_user.user.id, board_id, Action::View).await?;
+    let over_limit = BoardRepo::is_board_over_plan_limit(pool, &authz.board, authz.effective_plan)
+        .await
+        .map_err(crate::validation::map_store_error)?;
+    let ws_role = if over_limit { Role::Viewer } else { authz.role };
 
     let (ticket, expires_at) = state
         .ws_tickets()
@@ -184,7 +189,7 @@ pub async fn issue_ws_ticket(
             auth_user.user.id,
             auth_user.user.display_name,
             board_id,
-            authz.role,
+            ws_role,
             bound_origin.clone(),
         )
         .await;

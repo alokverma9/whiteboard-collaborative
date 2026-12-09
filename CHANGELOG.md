@@ -7,26 +7,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-10
+
+### Added
+
+- `DELETE /api/v1/me` self-service account deletion and `POST /api/v1/webhooks/clerk` (`user.deleted` Svix HMAC-SHA256 verification, idempotent replay protection, PII scrubbing, and live WebSocket room closure `4404`) (`P19-06`).
+- `.github/workflows/security.yml` with SHA-pinned CodeQL (`rust`, `javascript-typescript`) and OSV-Scanner, plus `.gitleaks.toml` and `osv-scanner.toml` (`P19-03`, `P19-04`).
+- `docs/SECURITY_REVIEW.md` covering `S-01`–`S-32` audit, `cargo-fuzz` runs (`decode_frame`, `decode_yjs_update`, `svg_writer`), OWASP ZAP baseline scan, and accepted risks (`D-025`) (`P19-01`, `P19-02`, `P19-05`, `P19-07`).
+
+### Fixed
+
+- Upgraded `jsonwebtoken` from `9.3.1` to `10.4.0` (`aws_lc_rs` backend) to resolve `GHSA-h395-gr6q-cpjc` (`P19-03`).
+
+## [0.13.0] - 2026-12-09
+
+### Added
+
+- `inkroom-loadtest` binary simulating multi-room `yrs` WebSocket clients with latency histograms, RSS sampling, and JSON/CSV outputs, plus nightly regression CI workflow (`P18-01`, `P18-06`).
+- `docs/PERFORMANCE.md` with measured 30s, 60s allocator comparison (`mimalloc` vs `tikv-jemallocator`, `D-020`), `dhat-heap` profiling, and 1-hour soak benchmarks (`P18-04`, `P18-05`, `P18-07`).
+
+### Changed
+
+- Reduced allocations on the `RoomActor` broadcast and presence paths (`has_dirty_cursor`, `filter_into`, `WRITER_BATCH_LIMIT = 16`, outside-loop `record_frames_out`) and enabled `mimalloc` as the default global allocator (`P18-02`, `P18-03`, `P18-04`).
+
 ## [0.12.0] - 2026-12-09
 
 ### Added
 
 - Migrations `0008_workspaces_audit.sql` and `0009_billing.sql` adding `workspaces`, `workspace_members`, `audit_log`, `billing_accounts`, and `webhook_events` with deny-all RLS and role revokes (`P17-01`).
-- Workspace management endpoints (`POST /workspaces`, `GET /workspaces`, `GET /workspaces/{id}`, `PUT|DELETE /workspaces/{id}/members/{userId}`) and board membership/plan inheritance for workspace boards (`P17-01`).
-- Append-only `audit_log` writes for workspace, member, board, and version actions, plus admin-only `GET /workspaces/{id}/audit-log` pagination and Workspace Admin UI (`/workspaces`) (`P17-02`).
+- Workspace management endpoints (`POST /workspaces`, `GET /workspaces`, `GET /workspaces/{id}`, `PUT|DELETE /workspaces/{id}/members/{userId}`), board membership/plan inheritance, and `/workspaces` admin & audit UI (`P17-01`, `P17-05`).
+- Append-only `audit_log` writes for workspace, member, board, version, and billing events, plus admin-only `GET /workspaces/{id}/audit-log` pagination (`P17-02`).
 - Stripe test-mode billing (`POST /billing/checkout-session`, `POST /billing/portal-session`, `POST /webhooks/stripe`) with constant-time HMAC-SHA256 `Stripe-Signature` verification, 5-minute timestamp tolerance, and `webhook_events` idempotency (`P17-03`).
-- Webhook-only plan transitions; downgrades preserve all boards and enforce read-only (`402 plan_limit_reached` on metadata edits and `viewer` role on WebSocket tickets) for over-limit boards (`P17-04`).
-- Pricing page checkout/portal wiring and Vitest/Rust integration tests covering webhook replay/forged signatures, plan transitions, workspace ACL, and audit entries (`P17-05`, `P17-06`).
+- Webhook-only plan transitions; downgrades preserve all boards and enforce read-only (`402 plan_limit_reached` / `viewer` role on WS) for over-limit boards (`P17-04`).
 
-## [0.12.0] - 2026-12-09
+## [0.11.0] - 2026-12-09
 
 ### Added
 
-- Team workspaces, workspace membership (`admin` / `member`), and board membership inheritance (`member` → `editor`, `admin` → `owner`) with `workspaces`, `workspace_members`, and `audit_log` migrations (`0008_workspaces_audit.sql`) (`P17-01`).
-- Append-only `audit_log` recording for workspace, board, member, version, and billing plan events, with admin-only cursor-paginated `GET /api/v1/workspaces/{id}/audit-log` endpoint and UI (`P17-02`).
-- Stripe test-mode billing (`0009_billing.sql`, `POST /api/v1/billing/checkout-session`, `POST /api/v1/billing/portal-session`, and `POST /api/v1/webhooks/stripe` with HMAC-SHA256 `Stripe-Signature` verification, 5-minute tolerance, and `webhook_events` idempotency) (`P17-03`).
-- Webhook-only plan transitions where plan downgrades make over-limit boards read-only without deleting any boards (`P17-04`).
-- Pricing page Stripe checkout/portal wiring, `/workspaces` admin & audit UI, and integration/Vitest tests (`P17-05`, `P17-06`).
+- `inkroom-export` crate implementing the `Scene` model, `rstar` region culling, escaped SVG writer, `resvg` PNG rasterization, and `svg2pdf` PDF export (`P16-01`).
+- Server-side export endpoint (`GET /api/v1/boards/{id}/export`) with plan entitlement checks, pixel-area caps, bounded `spawn_blocking` semaphore, and timeouts (`P16-02`).
+- Export dialog in the web editor (`PNG`, `SVG`, `PDF`) and golden/parity/fuzz tests (`P16-03`, `P16-04`).
+
+## [0.10.0] - 2026-12-09
+
+### Added
+
+- `rbush` client-side spatial index and viewport culling in `CanvasController` (`P15-02`).
+- Offscreen static-layer bitmap cache with region invalidation and zoom-based level-of-detail rendering (`P15-03`, `P15-04`).
+- Playwright canvas frame-rate benchmark for 20k-object boards (`P15-05`).
+
+## [0.9.0] - 2026-12-09
+
+### Added
+
+- Migration `0007_board_versions.sql` and `inkroom-store` version metadata/object-store persistence (`P14-01`, `P14-02`).
+- Automatic checkpoints, named versions, and non-destructive forward-edit `restore` in `RoomActor` with `pre_restore` checkpointing (`P14-03`, `P14-05`).
+- Version history side panel with preview and restore flow in the web editor (`P14-04`).
 
 ## [0.8.0] - 2026-12-09
 

@@ -80,6 +80,8 @@ pub struct Config {
     pub clerk_jwks_url: Option<String>,
     /// Clerk `azp` allowlist.
     pub clerk_authorized_parties: Vec<String>,
+    /// Optional Clerk webhook signing secret (`whsec_...`, redacted in logs/Debug).
+    pub clerk_webhook_secret: Option<SecretString>,
     /// Object storage URL (`file://...` or `s3://...`).
     pub blob_store_url: String,
     /// Optional S3/R2 endpoint URL.
@@ -148,6 +150,7 @@ impl Config {
         let clerk_issuer = parse_optional_url("CLERK_ISSUER", &mut get_env)?;
         let clerk_jwks_url = parse_optional_url("CLERK_JWKS_URL", &mut get_env)?;
         let clerk_authorized_parties = parse_csv_opt("CLERK_AUTHORIZED_PARTIES", &mut get_env);
+        let clerk_webhook_secret = parse_optional_secret("CLERK_WEBHOOK_SECRET", &mut get_env)?;
         let blob = parse_blob_config(&mut get_env)?;
         let stripe = parse_stripe_config(&mut get_env)?;
         let realtime = parse_realtime_config(&mut get_env)?;
@@ -166,6 +169,7 @@ impl Config {
             clerk_issuer,
             clerk_jwks_url,
             clerk_authorized_parties,
+            clerk_webhook_secret,
             blob_store_url: blob.store_url,
             s3_endpoint: blob.endpoint,
             s3_access_key_id: blob.access_key_id,

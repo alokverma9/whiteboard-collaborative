@@ -18,7 +18,7 @@ use inkroom_core::{
 };
 use inkroom_realtime::room::{RoomConfig, RoomRegistry};
 use inkroom_store::{BlobStore, PgPool, UserRepo, check_health, connect_pool_lazy};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use tower::ServiceBuilder;
 use tower_http::{
@@ -34,6 +34,7 @@ use tower_http::{
 };
 
 use crate::{
+    account::{delete_me, handle_clerk_webhook},
     auth::{AuthUser, JwksClient, JwksConfig, JwtValidator},
     billing::{
         StripeRuntimeConfig, create_checkout_session, create_portal_session, handle_stripe_webhook,
@@ -78,6 +79,7 @@ pub struct AppState {
     ip_tracker: Arc<IpConnectionTracker>,
     export_semaphore: Arc<tokio::sync::Semaphore>,
     stripe: StripeRuntimeConfig,
+    clerk_webhook_secret: Option<SecretString>,
 }
 
 impl AppState {
@@ -101,6 +103,7 @@ impl AppState {
             ip_tracker: IpConnectionTracker::new(20),
             export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
             stripe: StripeRuntimeConfig::default(),
+            clerk_webhook_secret: None,
         }
     }
 
@@ -134,6 +137,7 @@ impl AppState {
             ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
             export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
             stripe: stripe_runtime_from_config(config),
+            clerk_webhook_secret: config.clerk_webhook_secret.clone(),
         }
     }
 
@@ -201,6 +205,18 @@ impl AppState {
     pub fn with_stripe_config(mut self, stripe: StripeRuntimeConfig) -> Self {
         self.stripe = stripe;
         self
+    }
+
+    /// Override the Clerk webhook signing secret (used in integration tests).
+    #[must_use]
+    pub fn with_clerk_webhook_secret(mut self, secret: SecretString) -> Self {
+        self.clerk_webhook_secret = Some(secret);
+        self
+    }
+
+    /// Return the configured Clerk webhook signing secret, if any.
+    pub fn clerk_webhook_secret(&self) -> Option<&SecretString> {
+        self.clerk_webhook_secret.as_ref()
     }
 
     /// Return the Stripe runtime configuration.
@@ -301,6 +317,7 @@ impl AppState {
             ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
             export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
             stripe: stripe_runtime_from_config(config),
+            clerk_webhook_secret: config.clerk_webhook_secret.clone(),
         }
     }
 }
@@ -431,7 +448,7 @@ fn build_api_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/api/v1/plans", get(get_plans))
-        .route("/api/v1/me", get(get_me))
+        .route("/api/v1/me", get(get_me).delete(delete_me))
         .route("/api/v1/boards", get(list_boards).post(create_board))
         .route(
             "/api/v1/boards/{id}",
@@ -484,6 +501,7 @@ fn build_api_router(state: AppState) -> Router {
             post(create_portal_session),
         )
         .route("/api/v1/webhooks/stripe", post(handle_stripe_webhook))
+        .route("/api/v1/webhooks/clerk", post(handle_clerk_webhook))
         .with_state(state)
 }
 

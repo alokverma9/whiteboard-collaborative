@@ -1,7 +1,10 @@
 //! User repository (`users` table).
 
-use inkroom_core::{ids::UserId, plans::PlanTier};
-use sqlx::PgExecutor;
+use inkroom_core::{
+    ids::{BoardId, UserId},
+    plans::PlanTier,
+};
+use sqlx::{PgExecutor, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -213,5 +216,80 @@ impl UserRepo {
         .await?;
 
         Ok(count)
+    }
+
+    /// Soft-delete a user account, scrub PII (`display_name`, `avatar_url`), remove
+    /// non-owner board/workspace memberships, and soft-delete all active boards owned
+    /// by the user.
+    ///
+    /// Returns `Ok(None)` if the user does not exist or was already deleted, or
+    /// `Ok(Some(deleted_board_ids))` on success.
+    pub async fn soft_delete_account(
+        pool: &PgPool,
+        user_id: UserId,
+    ) -> Result<Option<Vec<BoardId>>, StoreError> {
+        let mut tx = pool.begin().await?;
+
+        let deleted_user = sqlx::query_scalar!(
+            r#"
+            UPDATE users
+            SET deleted_at = now(),
+                display_name = 'Deleted User',
+                avatar_url = NULL,
+                updated_at = now()
+            WHERE id = $1 AND deleted_at IS NULL
+            RETURNING id
+            "#,
+            user_id.as_uuid(),
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if deleted_user.is_none() {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+
+        let deleted_board_rows = sqlx::query_scalar!(
+            r#"
+            UPDATE boards
+            SET deleted_at = now(),
+                updated_at = now()
+            WHERE owner_id = $1 AND deleted_at IS NULL
+            RETURNING id
+            "#,
+            user_id.as_uuid(),
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        sqlx::query!(
+            r#"
+            DELETE FROM board_members
+            WHERE user_id = $1
+            "#,
+            user_id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query!(
+            r#"
+            DELETE FROM workspace_members
+            WHERE user_id = $1
+            "#,
+            user_id.as_uuid(),
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(Some(
+            deleted_board_rows
+                .into_iter()
+                .map(BoardId::from_uuid)
+                .collect(),
+        ))
     }
 }

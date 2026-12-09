@@ -24,7 +24,7 @@ Never include stack traces, SQL, or internal IDs of other users. Unknown JSON fi
 | Method | Path | Request | Response |
 |---|---|---|---|
 | GET | `/me` | — | `{ id, displayName, avatarUrl, plan, boardCount, limits }` |
-| DELETE | `/me` | — | `204`; soft-deletes user, removes owned boards after grace period (P19) |
+| DELETE | `/me` | — | `204`; soft-deletes user, scrubs PII (`displayName`/`avatarUrl`), soft-deletes owned boards, removes memberships, closes live owned rooms (`4404`) |
 
 ## Boards
 | Method | Path | Request | Response / Notes |
@@ -103,6 +103,7 @@ semaphore is full · hard timeout 30 s.
 | POST | `/billing/checkout-session` | `{ plan: "pro"\|"team", subject: {type, id} }` → `{ url }` |
 | POST | `/billing/portal-session` | → `{ url }` |
 | POST | `/webhooks/stripe` | *public*; verifies `Stripe-Signature` (HMAC-SHA256, 5-min tolerance), idempotent via `webhook_events` |
+| POST | `/webhooks/clerk` | *public*; verifies `svix-id`/`svix-timestamp`/`svix-signature` (HMAC-SHA256, 5-min tolerance), idempotent via `webhook_events`; handles `user.deleted` |
 
 ## Required HTTP behavior
 CORS: explicit origin allowlist, no wildcard with credentials. Request body limit 64 KiB (JSON routes). Request timeout 15 s.

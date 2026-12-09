@@ -95,7 +95,7 @@ fn require_version_history_plan(limits: &inkroom_core::plans::PlanLimits) -> Res
     Ok(())
 }
 
-fn require_blob_store(state: &AppState) -> Result<&BlobStore, AppError> {
+pub(crate) fn require_blob_store(state: &AppState) -> Result<&BlobStore, AppError> {
     state
         .blob_store()
         .ok_or_else(|| AppError::new(ErrorCode::Busy, "Blob store is not initialized."))
@@ -320,7 +320,7 @@ async fn load_persisted_room_state(
     })
 }
 
-async fn load_and_encode_persisted_doc(
+pub(crate) async fn load_and_encode_persisted_doc(
     pool: &PgPool,
     blob_store: &BlobStore,
     board_id: BoardId,

@@ -159,6 +159,15 @@ pub enum AppError {
         detail: Cow<'static, str>,
     },
 
+    /// Server busy (`503 busy`) with `Retry-After` seconds.
+    #[error("Busy({retry_after_secs}s): {detail}")]
+    Busy {
+        /// Seconds until caller should retry.
+        retry_after_secs: u64,
+        /// Safe detail message.
+        detail: Cow<'static, str>,
+    },
+
     /// Unexpected internal error; logged server-side and redacted from clients (S-05).
     #[error("internal server error")]
     Internal(#[from] anyhow::Error),
@@ -191,6 +200,14 @@ impl AppError {
         }
     }
 
+    /// Construct a `503 busy` error with a `Retry-After` header value in seconds.
+    pub fn busy(retry_after_secs: u64, detail: impl Into<Cow<'static, str>>) -> Self {
+        Self::Busy {
+            retry_after_secs: retry_after_secs.max(1),
+            detail: detail.into(),
+        }
+    }
+
     fn into_pending(self) -> (PendingProblem, Option<u64>) {
         match self {
             Self::Client { code, detail } => (PendingProblem { code, detail }, None),
@@ -200,6 +217,16 @@ impl AppError {
             } => (
                 PendingProblem {
                     code: ErrorCode::RateLimited,
+                    detail,
+                },
+                Some(retry_after_secs),
+            ),
+            Self::Busy {
+                retry_after_secs,
+                detail,
+            } => (
+                PendingProblem {
+                    code: ErrorCode::Busy,
                     detail,
                 },
                 Some(retry_after_secs),

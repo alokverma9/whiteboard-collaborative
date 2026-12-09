@@ -10,6 +10,7 @@ pub mod authz;
 pub mod boards;
 pub mod config;
 pub mod error;
+pub mod exports;
 pub mod http;
 pub mod members;
 pub mod persistence;

@@ -40,6 +40,7 @@ use crate::{
     error::{
         AppError, ErrorCode, fallback_404, fallback_405, handle_panic, normalize_problem_responses,
     },
+    exports::export_board,
     members::{delete_member, list_members, put_member},
     persistence::ServerRoomPersistence,
     share_links::{
@@ -53,6 +54,7 @@ use crate::{
 };
 
 const DEFAULT_PUBLIC_APP_ORIGIN: &str = "http://localhost:5173";
+const DEFAULT_EXPORT_CONCURRENCY: usize = 4;
 
 /// Shared application state attached to HTTP route handlers.
 #[derive(Clone)]
@@ -67,6 +69,7 @@ pub struct AppState {
     ws_tickets: Arc<WsTicketService>,
     rooms: Arc<RoomRegistry>,
     ip_tracker: Arc<IpConnectionTracker>,
+    export_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -88,6 +91,7 @@ impl AppState {
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
             rooms: RoomRegistry::with_persistence(RoomConfig::default(), persistence),
             ip_tracker: IpConnectionTracker::new(20),
+            export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
         }
     }
 
@@ -119,6 +123,7 @@ impl AppState {
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
             rooms,
             ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
+            export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
         }
     }
 
@@ -172,6 +177,18 @@ impl AppState {
     pub fn with_blob_store(mut self, blob_store: BlobStore) -> Self {
         self.blob_store = Some(blob_store);
         self
+    }
+
+    /// Override the export concurrency semaphore (used in integration tests).
+    #[must_use]
+    pub fn with_export_semaphore(mut self, semaphore: Arc<tokio::sync::Semaphore>) -> Self {
+        self.export_semaphore = semaphore;
+        self
+    }
+
+    /// Return the export concurrency semaphore.
+    pub fn export_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.export_semaphore
     }
 
     /// Return the configured [`BlobStore`], if initialized.
@@ -260,6 +277,7 @@ impl AppState {
             ws_tickets: Arc::new(WsTicketService::with_defaults()),
             rooms,
             ip_tracker: IpConnectionTracker::new(config.max_connections_per_ip),
+            export_semaphore: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_CONCURRENCY)),
         }
     }
 }
@@ -413,6 +431,7 @@ fn build_api_router(state: AppState) -> Router {
             "/api/v1/boards/{id}/versions/{versionId}/restore",
             post(restore_version),
         )
+        .route("/api/v1/boards/{id}/exports", post(export_board))
         .with_state(state)
 }
 

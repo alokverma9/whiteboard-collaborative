@@ -1,3 +1,4 @@
+import { compareZIndex } from "../crdt/fractional-index";
 import type { BoardObject } from "../crdt/schema";
 import {
   getObjectBBox,
@@ -6,6 +7,7 @@ import {
   getVisibleWorldBounds,
   resolveStrokeWorldPoints,
   worldToScreen,
+  type BBox,
   type Camera,
   type Rect,
 } from "../geometry";
@@ -16,7 +18,7 @@ import {
   resolveCanvasThemeColors,
   type CanvasThemeColors,
 } from "./palette";
-import { StrokePointCache, drawSmoothedStroke } from "./stroke";
+import { StrokePointCache, drawSmoothedStroke, drawSmoothedStrokeLod } from "./stroke";
 import { wrapLines } from "./text-metrics";
 
 export const DOT_GRID_SPACING = 24;
@@ -24,6 +26,14 @@ export const MAX_DRAWN_OBJECTS_PER_FRAME = 2_500;
 export const MAX_REMOTE_LIVE_STROKES_PER_FRAME = 64;
 export const DEFAULT_MAX_FRAME_DRAW_MS = 32;
 const HANDLE_SIZE_PX = 8;
+const MAX_DIRTY_REGIONS = 16;
+
+export interface RenderFrameStats {
+  readonly frameMs: number;
+  readonly visibleCount: number;
+  readonly totalCount: number;
+  readonly staticCacheHit: boolean;
+}
 
 export interface RemoteLiveStrokeDraft {
   readonly points: readonly Point[];
@@ -72,7 +82,9 @@ export type EphemeralDraft =
     };
 
 export interface RenderSceneState {
-  readonly objects: readonly BoardObject[];
+  readonly objects?: readonly BoardObject[];
+  readonly objectsById?: ReadonlyMap<string, BoardObject>;
+  readonly transformOverrides?: ReadonlyMap<string, Rect & { readonly fontSize?: number }>;
   readonly spatialIndex: BoardSpatialIndex;
   readonly camera: Camera;
   readonly selectedIds: ReadonlySet<string>;
@@ -114,15 +126,13 @@ function drawArrowhead(
 function drawDotGrid(
   ctx: CanvasRenderingContext2D,
   camera: Camera,
-  viewportW: number,
-  viewportH: number,
+  visible: BBox,
   dotColor: string,
 ): void {
   if (camera.zoom < 0.35) {
     return;
   }
 
-  const visible = getVisibleWorldBounds(camera, viewportW, viewportH, DOT_GRID_SPACING);
   const startX = Math.floor(visible.minX / DOT_GRID_SPACING) * DOT_GRID_SPACING;
   const startY = Math.floor(visible.minY / DOT_GRID_SPACING) * DOT_GRID_SPACING;
 
@@ -145,6 +155,7 @@ function drawObject(
   theme: CanvasThemeColors,
   strokeCache: StrokePointCache,
   isEditing: boolean,
+  zoom: number,
 ): void {
   switch (obj.type) {
     case "stroke": {
@@ -154,10 +165,19 @@ function drawObject(
       }
       const worldPoints = resolveStrokeWorldPoints(obj, cached.points, cached.span);
       const displayColor = resolveCanvasDisplayColor(obj.color, theme);
-      drawSmoothedStroke(ctx, worldPoints, obj.width, displayColor);
+      drawSmoothedStrokeLod(ctx, worldPoints, obj.width, displayColor, zoom, obj.w, obj.h);
       return;
     }
     case "rect": {
+      if (obj.w * zoom < 1.5 && obj.h * zoom < 1.5) {
+        const color =
+          obj.fill !== "transparent"
+            ? resolveCanvasDisplayColor(obj.fill, theme)
+            : resolveCanvasDisplayColor(obj.stroke, theme);
+        ctx.fillStyle = color;
+        ctx.fillRect(obj.x, obj.y, Math.max(obj.w, 1 / zoom), Math.max(obj.h, 1 / zoom));
+        return;
+      }
       if (obj.fill !== "transparent") {
         ctx.fillStyle = resolveCanvasDisplayColor(obj.fill, theme);
         ctx.fillRect(obj.x, obj.y, obj.w, obj.h);
@@ -171,6 +191,15 @@ function drawObject(
       return;
     }
     case "ellipse": {
+      if (obj.w * zoom < 4 && obj.h * zoom < 4) {
+        const color =
+          obj.fill !== "transparent"
+            ? resolveCanvasDisplayColor(obj.fill, theme)
+            : resolveCanvasDisplayColor(obj.stroke, theme);
+        ctx.fillStyle = color;
+        ctx.fillRect(obj.x, obj.y, Math.max(obj.w, 1 / zoom), Math.max(obj.h, 1 / zoom));
+        return;
+      }
       const rx = obj.w / 2;
       const ry = obj.h / 2;
       const cx = obj.x + rx;
@@ -200,13 +229,13 @@ function drawObject(
       ctx.lineWidth = obj.strokeWidth;
       ctx.lineCap = "round";
       ctx.stroke();
-      if (obj.type === "arrow") {
+      if (obj.type === "arrow" && Math.hypot(p2.x - p1.x, p2.y - p1.y) * zoom >= 6) {
         drawArrowhead(ctx, p1, p2, obj.strokeWidth, color);
       }
       return;
     }
     case "text": {
-      if (isEditing) {
+      if (isEditing || obj.fontSize * zoom < 4) {
         return;
       }
       const displayColor = resolveCanvasDisplayColor(obj.color, theme);
@@ -224,6 +253,11 @@ function drawObject(
       return;
     }
     case "sticky": {
+      if (obj.w * zoom < 6 || obj.h * zoom < 6) {
+        ctx.fillStyle = obj.color;
+        ctx.fillRect(obj.x, obj.y, Math.max(obj.w, 1 / zoom), Math.max(obj.h, 1 / zoom));
+        return;
+      }
       const radius = 8;
       ctx.beginPath();
       ctx.roundRect(obj.x, obj.y, obj.w, obj.h, radius);
@@ -233,7 +267,7 @@ function drawObject(
       ctx.lineWidth = 1;
       ctx.stroke();
 
-      if (!isEditing && obj.text.length > 0) {
+      if (!isEditing && obj.text.length > 0 && 15 * zoom >= 4) {
         const pad = 12;
         const fontSize = 15;
         const lineHeight = 21;
@@ -354,9 +388,89 @@ function drawSelectionOverlay(
   }
 }
 
+function resolveEffectiveObject(
+  obj: BoardObject,
+  overrides: ReadonlyMap<string, Rect & { readonly fontSize?: number }> | undefined,
+): BoardObject {
+  if (overrides === undefined || overrides.size === 0) {
+    return obj;
+  }
+  const ov = overrides.get(obj.id);
+  return ov !== undefined ? { ...obj, ...ov } : obj;
+}
+
+function queryVisibleObjects(
+  state: RenderSceneState,
+  bounds: BBox,
+): { readonly items: BoardObject[]; readonly totalCount: number } {
+  if (state.objectsById !== undefined) {
+    const ids = state.spatialIndex.queryBBoxIds(bounds);
+    const items: BoardObject[] = [];
+    for (const id of ids) {
+      const obj = state.objectsById.get(id);
+      if (obj !== undefined) {
+        items.push(resolveEffectiveObject(obj, state.transformOverrides));
+      }
+    }
+    items.sort((a, b) => compareZIndex(a.z, b.z));
+    return { items, totalCount: state.objectsById.size };
+  }
+
+  const objects = state.objects ?? [];
+  const visibleIds = state.spatialIndex.queryBBox(bounds);
+  const items: BoardObject[] = [];
+  for (const obj of objects) {
+    if (visibleIds.has(obj.id)) {
+      items.push(resolveEffectiveObject(obj, state.transformOverrides));
+    }
+  }
+  return { items, totalCount: objects.length };
+}
+
+function resolveSelectedObjects(state: RenderSceneState): BoardObject[] {
+  if (state.selectedIds.size === 0) {
+    return [];
+  }
+  const selected: BoardObject[] = [];
+  if (state.objectsById !== undefined) {
+    for (const id of state.selectedIds) {
+      if (id === state.editingObjectId) continue;
+      const obj = state.objectsById.get(id);
+      if (obj !== undefined) {
+        selected.push(resolveEffectiveObject(obj, state.transformOverrides));
+      }
+    }
+    if (selected.length > 1) {
+      selected.sort((a, b) => compareZIndex(a.z, b.z));
+    }
+    return selected;
+  }
+  for (const obj of state.objects ?? []) {
+    if (state.selectedIds.has(obj.id) && state.editingObjectId !== obj.id) {
+      selected.push(resolveEffectiveObject(obj, state.transformOverrides));
+    }
+  }
+  return selected;
+}
+
+function buildOverrideSignature(
+  overrides: ReadonlyMap<string, Rect & { readonly fontSize?: number }> | undefined,
+): string {
+  if (overrides === undefined || overrides.size === 0) {
+    return "";
+  }
+  let sig = "";
+  for (const [id, r] of overrides) {
+    sig += `${id}:${String(r.x)},${String(r.y)},${String(r.w)},${String(r.h)},${String(r.fontSize ?? "")};`;
+  }
+  return sig;
+}
+
 /**
  * DPR-aware Canvas2D renderer driven by `requestAnimationFrame` + dirty flag.
- * Renders only objects intersecting the visible camera bounds via `BoardSpatialIndex`.
+ * Renders only objects intersecting the visible camera bounds via `BoardSpatialIndex`,
+ * caches the static layer (grid + committed objects) into an offscreen bitmap with
+ * region invalidation and pan-shift blitting, and applies zoom-aware LOD.
  */
 export class BoardRenderer {
   private canvas: HTMLCanvasElement;
@@ -365,12 +479,28 @@ export class BoardRenderer {
   private strokeCache = new StrokePointCache();
   private themeColors: CanvasThemeColors;
 
+  private staticCanvas: HTMLCanvasElement | null = null;
+  private staticCtx: CanvasRenderingContext2D | null = null;
+  private panScratchCanvas: HTMLCanvasElement | null = null;
+  private panScratchCtx: CanvasRenderingContext2D | null = null;
+  private staticCacheSupported = true;
+  private staticFullDirty = true;
+  private dirtyWorldRegions: BBox[] = [];
+  private cachedCamera: Camera | null = null;
+  private cachedShowGrid: boolean | null = null;
+  private cachedEditingId: string | null = null;
+  private cachedOverrideSig = "";
+  private cachedThemeKey = "";
+
   private viewportWidth = 0;
   private viewportHeight = 0;
   private dpr = 1;
   private dirty = true;
   private rafId: number | null = null;
   private lastRenderMs = 0;
+  private lastVisibleCount = 0;
+  private lastTotalCount = 0;
+  private lastStaticCacheHit = false;
 
   constructor(canvas: HTMLCanvasElement, getState: () => RenderSceneState) {
     this.canvas = canvas;
@@ -381,7 +511,7 @@ export class BoardRenderer {
 
   refreshTheme(): void {
     this.themeColors = resolveCanvasThemeColors(this.canvas);
-    this.markDirty();
+    this.invalidateAll();
   }
 
   resize(widthCss: number, heightCss: number, devicePixelRatio: number): void {
@@ -398,6 +528,8 @@ export class BoardRenderer {
     this.dpr = safeDpr;
     this.canvas.width = Math.round(safeW * safeDpr);
     this.canvas.height = Math.round(safeH * safeDpr);
+    this.staticFullDirty = true;
+    this.dirtyWorldRegions.length = 0;
     this.markDirty();
   }
 
@@ -406,8 +538,30 @@ export class BoardRenderer {
     this.scheduleFrame();
   }
 
+  invalidateAll(): void {
+    this.staticFullDirty = true;
+    this.dirtyWorldRegions.length = 0;
+    this.markDirty();
+  }
+
+  invalidateWorldRegion(bbox: BBox): void {
+    if (!this.staticFullDirty) {
+      if (this.dirtyWorldRegions.length >= MAX_DIRTY_REGIONS) {
+        this.staticFullDirty = true;
+        this.dirtyWorldRegions.length = 0;
+      } else {
+        this.dirtyWorldRegions.push(bbox);
+      }
+    }
+    this.markDirty();
+  }
+
   pruneCache(activeIds: ReadonlySet<string>): void {
     this.strokeCache.prune(activeIds);
+  }
+
+  pruneObject(id: string): void {
+    this.strokeCache.pruneOne(id);
   }
 
   getStrokeCache(): StrokePointCache {
@@ -416,6 +570,15 @@ export class BoardRenderer {
 
   getLastRenderMs(): number {
     return this.lastRenderMs;
+  }
+
+  getLastRenderStats(): RenderFrameStats {
+    return {
+      frameMs: this.lastRenderMs,
+      visibleCount: this.lastVisibleCount,
+      totalCount: this.lastTotalCount,
+      staticCacheHit: this.lastStaticCacheHit,
+    };
   }
 
   start(): void {
@@ -427,6 +590,153 @@ export class BoardRenderer {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+  }
+
+  private ensureStaticLayers(): boolean {
+    if (!this.staticCacheSupported || typeof document === "undefined") {
+      return false;
+    }
+    const targetW = this.canvas.width;
+    const targetH = this.canvas.height;
+    if (this.staticCanvas === null) {
+      this.staticCanvas = document.createElement("canvas");
+      this.staticCtx = this.staticCanvas.getContext("2d");
+      if (this.staticCtx === null) {
+        this.staticCacheSupported = false;
+        this.staticCanvas = null;
+        return false;
+      }
+    }
+    if (this.staticCanvas.width !== targetW || this.staticCanvas.height !== targetH) {
+      this.staticCanvas.width = targetW;
+      this.staticCanvas.height = targetH;
+      this.staticFullDirty = true;
+    }
+    return true;
+  }
+
+  private ensurePanScratch(): CanvasRenderingContext2D | null {
+    if (this.staticCanvas === null || typeof document === "undefined") {
+      return null;
+    }
+    if (this.panScratchCanvas === null) {
+      this.panScratchCanvas = document.createElement("canvas");
+      this.panScratchCtx = this.panScratchCanvas.getContext("2d");
+      if (this.panScratchCtx === null) {
+        return null;
+      }
+    }
+    if (
+      this.panScratchCanvas.width !== this.staticCanvas.width ||
+      this.panScratchCanvas.height !== this.staticCanvas.height
+    ) {
+      this.panScratchCanvas.width = this.staticCanvas.width;
+      this.panScratchCanvas.height = this.staticCanvas.height;
+    }
+    return this.panScratchCtx;
+  }
+
+  private drawStaticScene(
+    targetCtx: CanvasRenderingContext2D,
+    state: RenderSceneState,
+    theme: CanvasThemeColors,
+    visibleBounds: BBox,
+    startMs: number,
+  ): { readonly drawn: number; readonly total: number } {
+    targetCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    targetCtx.fillStyle = theme.background;
+    targetCtx.fillRect(0, 0, this.viewportWidth, this.viewportHeight);
+
+    targetCtx.save();
+    targetCtx.scale(state.camera.zoom, state.camera.zoom);
+    targetCtx.translate(-state.camera.x, -state.camera.y);
+
+    if (state.showGrid) {
+      drawDotGrid(targetCtx, state.camera, visibleBounds, theme.dot);
+    }
+
+    const { items, totalCount } = queryVisibleObjects(state, visibleBounds);
+    const maxObjects = state.maxDrawnObjectsPerFrame ?? MAX_DRAWN_OBJECTS_PER_FRAME;
+    const maxFrameMs = state.maxFrameDrawMs ?? DEFAULT_MAX_FRAME_DRAW_MS;
+    let drawnCount = 0;
+
+    for (const obj of items) {
+      if (drawnCount >= maxObjects) {
+        break;
+      }
+      if (drawnCount > 0 && (drawnCount & 63) === 0 && performance.now() - startMs >= maxFrameMs) {
+        break;
+      }
+      drawObject(
+        targetCtx,
+        obj,
+        theme,
+        this.strokeCache,
+        state.editingObjectId === obj.id,
+        state.camera.zoom,
+      );
+      drawnCount += 1;
+    }
+
+    targetCtx.restore();
+    return { drawn: drawnCount, total: totalCount };
+  }
+
+  private drawStaticRegion(
+    targetCtx: CanvasRenderingContext2D,
+    state: RenderSceneState,
+    theme: CanvasThemeColors,
+    worldRegion: BBox,
+  ): void {
+    const padPx = 4;
+    const tl = worldToScreen(state.camera, worldRegion.minX, worldRegion.minY);
+    const br = worldToScreen(state.camera, worldRegion.maxX, worldRegion.maxY);
+    const sx = Math.max(0, Math.floor(tl.x - padPx));
+    const sy = Math.max(0, Math.floor(tl.y - padPx));
+    const ex = Math.min(this.viewportWidth, Math.ceil(br.x + padPx));
+    const ey = Math.min(this.viewportHeight, Math.ceil(br.y + padPx));
+    const sw = ex - sx;
+    const sh = ey - sy;
+    if (sw <= 0 || sh <= 0) {
+      return;
+    }
+
+    targetCtx.save();
+    targetCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    targetCtx.beginPath();
+    targetCtx.rect(sx, sy, sw, sh);
+    targetCtx.clip();
+
+    targetCtx.fillStyle = theme.background;
+    targetCtx.fillRect(sx, sy, sw, sh);
+
+    targetCtx.scale(state.camera.zoom, state.camera.zoom);
+    targetCtx.translate(-state.camera.x, -state.camera.y);
+
+    const expandedWorld: BBox = {
+      minX: worldRegion.minX - padPx / state.camera.zoom,
+      minY: worldRegion.minY - padPx / state.camera.zoom,
+      maxX: worldRegion.maxX + padPx / state.camera.zoom,
+      maxY: worldRegion.maxY + padPx / state.camera.zoom,
+    };
+
+    if (state.showGrid) {
+      drawDotGrid(targetCtx, state.camera, expandedWorld, theme.dot);
+    }
+
+    const { items } = queryVisibleObjects(state, expandedWorld);
+    for (const obj of items) {
+      drawObject(
+        targetCtx,
+        obj,
+        theme,
+        this.strokeCache,
+        state.editingObjectId === obj.id,
+        state.camera.zoom,
+      );
+    }
+
+    targetCtx.restore();
   }
 
   /** Render one frame synchronously (also usable in benchmarks/tests). */
@@ -441,51 +751,134 @@ export class BoardRenderer {
 
     const state = this.getState();
     const theme = this.themeColors;
-
-    // 1. Clear full backing buffer in screen space
-    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    ctx.fillStyle = theme.background;
-    ctx.fillRect(0, 0, this.viewportWidth, this.viewportHeight);
-
-    // 2. Apply camera transform into world space
-    ctx.save();
-    ctx.scale(state.camera.zoom, state.camera.zoom);
-    ctx.translate(-state.camera.x, -state.camera.y);
-
-    if (state.showGrid) {
-      drawDotGrid(ctx, state.camera, this.viewportWidth, this.viewportHeight, theme.dot);
-    }
-
-    // 3. Viewport cull via R-tree and draw in canonical z-order, capped per frame
     const visibleBounds = getVisibleWorldBounds(
       state.camera,
       this.viewportWidth,
       this.viewportHeight,
       32 / state.camera.zoom,
     );
-    const visibleIds = state.spatialIndex.queryBBox(visibleBounds);
-    const selectedObjects: BoardObject[] = [];
-    const maxObjects = state.maxDrawnObjectsPerFrame ?? MAX_DRAWN_OBJECTS_PER_FRAME;
-    const maxFrameMs = state.maxFrameDrawMs ?? DEFAULT_MAX_FRAME_DRAW_MS;
-    let drawnCount = 0;
 
-    for (const obj of state.objects) {
-      if (state.selectedIds.has(obj.id) && state.editingObjectId !== obj.id) {
-        selectedObjects.push(obj);
+    if (this.ensureStaticLayers() && this.staticCanvas !== null && this.staticCtx !== null) {
+      const themeKey = `${theme.background}|${theme.dot}|${theme.inkOnCanvas}`;
+      const overrideSig = buildOverrideSignature(state.transformOverrides);
+      const invalidBase =
+        this.cachedShowGrid !== state.showGrid ||
+        this.cachedEditingId !== state.editingObjectId ||
+        this.cachedThemeKey !== themeKey ||
+        this.cachedOverrideSig !== overrideSig ||
+        this.cachedCamera === null ||
+        this.cachedCamera.zoom !== state.camera.zoom;
+
+      if (invalidBase) {
+        this.staticFullDirty = true;
+      } else if (
+        !this.staticFullDirty &&
+        this.cachedCamera !== null &&
+        (this.cachedCamera.x !== state.camera.x || this.cachedCamera.y !== state.camera.y)
+      ) {
+        const dxCss = (this.cachedCamera.x - state.camera.x) * state.camera.zoom;
+        const dyCss = (this.cachedCamera.y - state.camera.y) * state.camera.zoom;
+        if (Math.abs(dxCss) >= this.viewportWidth || Math.abs(dyCss) >= this.viewportHeight) {
+          this.staticFullDirty = true;
+        } else {
+          const scratchCtx = this.ensurePanScratch();
+          if (scratchCtx !== null && this.panScratchCanvas !== null) {
+            const dxPx = Math.round(dxCss * this.dpr);
+            const dyPx = Math.round(dyCss * this.dpr);
+            scratchCtx.setTransform(1, 0, 0, 1, 0, 0);
+            scratchCtx.clearRect(0, 0, this.panScratchCanvas.width, this.panScratchCanvas.height);
+            scratchCtx.drawImage(this.staticCanvas, 0, 0);
+            this.staticCtx.setTransform(1, 0, 0, 1, 0, 0);
+            this.staticCtx.drawImage(this.panScratchCanvas, dxPx, dyPx);
+
+            // Queue newly exposed horizontal/vertical strips
+            const padWorld = 8 / state.camera.zoom;
+            if (dxPx !== 0) {
+              const stripW = Math.abs(dxPx) / this.dpr / state.camera.zoom + padWorld;
+              if (dxPx > 0) {
+                this.dirtyWorldRegions.push({
+                  minX: state.camera.x,
+                  minY: state.camera.y,
+                  maxX: state.camera.x + stripW,
+                  maxY: state.camera.y + this.viewportHeight / state.camera.zoom,
+                });
+              } else {
+                const rightWorld = state.camera.x + this.viewportWidth / state.camera.zoom;
+                this.dirtyWorldRegions.push({
+                  minX: rightWorld - stripW,
+                  minY: state.camera.y,
+                  maxX: rightWorld,
+                  maxY: state.camera.y + this.viewportHeight / state.camera.zoom,
+                });
+              }
+            }
+            if (dyPx !== 0) {
+              const stripH = Math.abs(dyPx) / this.dpr / state.camera.zoom + padWorld;
+              if (dyPx > 0) {
+                this.dirtyWorldRegions.push({
+                  minX: state.camera.x,
+                  minY: state.camera.y,
+                  maxX: state.camera.x + this.viewportWidth / state.camera.zoom,
+                  maxY: state.camera.y + stripH,
+                });
+              } else {
+                const bottomWorld = state.camera.y + this.viewportHeight / state.camera.zoom;
+                this.dirtyWorldRegions.push({
+                  minX: state.camera.x,
+                  minY: bottomWorld - stripH,
+                  maxX: state.camera.x + this.viewportWidth / state.camera.zoom,
+                  maxY: bottomWorld,
+                });
+              }
+            }
+          } else {
+            this.staticFullDirty = true;
+          }
+        }
       }
-      if (!visibleIds.has(obj.id)) {
-        continue;
+
+      if (this.staticFullDirty) {
+        const res = this.drawStaticScene(this.staticCtx, state, theme, visibleBounds, start);
+        this.lastVisibleCount = res.drawn;
+        this.lastTotalCount = res.total;
+        this.lastStaticCacheHit = false;
+        this.staticFullDirty = false;
+        this.dirtyWorldRegions.length = 0;
+      } else if (this.dirtyWorldRegions.length > 0) {
+        for (const region of this.dirtyWorldRegions) {
+          this.drawStaticRegion(this.staticCtx, state, theme, region);
+        }
+        this.dirtyWorldRegions.length = 0;
+        this.lastVisibleCount = state.spatialIndex.queryBBoxIds(visibleBounds).length;
+        this.lastTotalCount = state.objectsById?.size ?? state.objects?.length ?? 0;
+        this.lastStaticCacheHit = false;
+      } else {
+        this.lastStaticCacheHit = true;
       }
-      if (drawnCount >= maxObjects) {
-        continue;
-      }
-      if (drawnCount > 0 && (drawnCount & 63) === 0 && performance.now() - start >= maxFrameMs) {
-        drawnCount = maxObjects;
-        continue;
-      }
-      drawObject(ctx, obj, theme, this.strokeCache, state.editingObjectId === obj.id);
-      drawnCount += 1;
+
+      this.cachedCamera = state.camera;
+      this.cachedShowGrid = state.showGrid;
+      this.cachedEditingId = state.editingObjectId;
+      this.cachedThemeKey = themeKey;
+      this.cachedOverrideSig = overrideSig;
+
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.drawImage(this.staticCanvas, 0, 0);
+      ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    } else {
+      const res = this.drawStaticScene(ctx, state, theme, visibleBounds, start);
+      this.lastVisibleCount = res.drawn;
+      this.lastTotalCount = res.total;
+      this.lastStaticCacheHit = false;
     }
+
+    // Dynamic overlays in world space
+    ctx.save();
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.scale(state.camera.zoom, state.camera.zoom);
+    ctx.translate(-state.camera.x, -state.camera.y);
+
+    const selectedObjects = resolveSelectedObjects(state);
 
     if (state.remoteLiveStrokes !== undefined && state.remoteLiveStrokes.length > 0) {
       const limit = Math.min(state.remoteLiveStrokes.length, MAX_REMOTE_LIVE_STROKES_PER_FRAME);

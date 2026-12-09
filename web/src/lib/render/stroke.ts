@@ -61,9 +61,73 @@ export class StrokePointCache {
     }
   }
 
+  pruneOne(id: string): void {
+    this.cache.delete(id);
+  }
+
   clear(): void {
     this.cache.clear();
   }
+}
+
+/**
+ * Draw a stroke with zoom-aware level-of-detail:
+ * - Tiny strokes (< 2 px on screen) collapse to a single dot/rect.
+ * - Small/zoomed-out strokes decimate points < 1.5 px apart and use polylines.
+ */
+export function drawSmoothedStrokeLod(
+  ctx: CanvasRenderingContext2D,
+  points: readonly Point[],
+  width: number,
+  color: string,
+  zoom: number,
+  worldW: number,
+  worldH: number,
+): void {
+  if (points.length === 0) {
+    return;
+  }
+  const maxScreenSpan = Math.max(worldW, worldH) * zoom;
+  const first = points[0];
+  if (first !== undefined && maxScreenSpan < 2) {
+    const size = Math.max(width, 1.5 / zoom);
+    ctx.fillStyle = color;
+    ctx.fillRect(first.x - size / 2, first.y - size / 2, size, size);
+    return;
+  }
+
+  if (points.length > 6 && (zoom < 0.5 || maxScreenSpan < 48)) {
+    const minDistSq = (1.5 / zoom) * (1.5 / zoom);
+    ctx.beginPath();
+    if (first !== undefined) {
+      ctx.moveTo(first.x, first.y);
+      let lastX = first.x;
+      let lastY = first.y;
+      for (let i = 1; i < points.length - 1; i += 1) {
+        const pt = points[i];
+        if (pt === undefined) continue;
+        const dx = pt.x - lastX;
+        const dy = pt.y - lastY;
+        if (dx * dx + dy * dy >= minDistSq) {
+          ctx.lineTo(pt.x, pt.y);
+          lastX = pt.x;
+          lastY = pt.y;
+        }
+      }
+      const last = points[points.length - 1];
+      if (last !== undefined) {
+        ctx.lineTo(last.x, last.y);
+      }
+    }
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.stroke();
+    return;
+  }
+
+  drawSmoothedStroke(ctx, points, width, color);
 }
 
 /**

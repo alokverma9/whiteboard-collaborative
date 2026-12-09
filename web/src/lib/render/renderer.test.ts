@@ -230,4 +230,74 @@ describe("BoardRenderer", () => {
     expect(mock.drawCalls.rect).toBe(16);
     expect(mock.drawCalls.stroke).toBe(MAX_REMOTE_LIVE_STROKES_PER_FRAME);
   });
+
+  it("skips tiny text and simplifies tiny strokes at low zoom (LOD)", () => {
+    const canvas = document.createElement("canvas");
+    const mock = createMockContext();
+    vi.spyOn(canvas, "getContext").mockReturnValue(mock.ctx);
+
+    const objects: BoardObject[] = [
+      {
+        id: "tiny-text",
+        type: "text",
+        x: 10,
+        y: 10,
+        w: 100,
+        h: 30,
+        rotation: 0,
+        z: "a0",
+        createdBy: "u1",
+        createdAt: 1,
+        text: "Should be skipped at 0.1x zoom",
+        fontSize: 16,
+        color: "#1b1c1f",
+      },
+      {
+        id: "tiny-stroke",
+        type: "stroke",
+        x: 50,
+        y: 50,
+        w: 5,
+        h: 5,
+        rotation: 0,
+        z: "a1",
+        createdBy: "u1",
+        createdAt: 1,
+        points: packStrokePoints(
+          [
+            { x: 50, y: 50 },
+            { x: 52, y: 52 },
+            { x: 55, y: 55 },
+          ],
+          50,
+          50,
+        ),
+        color: "#1b1c1f",
+        width: 2,
+      },
+    ];
+
+    const spatialIndex = new BoardSpatialIndex();
+    spatialIndex.rebuild(objects);
+
+    const state: RenderSceneState = {
+      objects,
+      spatialIndex,
+      camera: { x: 0, y: 0, zoom: 0.1 },
+      selectedIds: new Set(),
+      editingObjectId: null,
+      marqueeRect: null,
+      draft: null,
+      showGrid: false,
+    };
+
+    const renderer = new BoardRenderer(canvas, () => state);
+    renderer.resize(800, 600, 1);
+    renderer.renderNow();
+
+    // Text skipped (16 * 0.1 = 1.6px < 4px); tiny stroke collapsed to 1 fillRect dot
+    expect(mock.drawCalls.text).toBe(0);
+    expect(mock.drawCalls.stroke).toBe(0);
+    expect(mock.drawCalls.rect).toBe(2); // 1 background clear + 1 dot rect
+  });
 });

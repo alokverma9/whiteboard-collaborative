@@ -8,6 +8,7 @@ export {
   type RemoteCursorOverlay,
   type RemoteLiveStrokeDraft,
   type RemoteSelectionOverlay,
+  type RenderFrameStats,
   type RenderSceneState,
 } from "./canvas-renderer";
 export {

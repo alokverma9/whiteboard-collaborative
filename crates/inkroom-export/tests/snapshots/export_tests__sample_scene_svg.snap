@@ -1,0 +1,19 @@
+---
+source: crates/inkroom-export/tests/export_tests.rs
+expression: svg
+---
+<svg xmlns="http://www.w3.org/2000/svg" width="420" height="380" viewBox="0 0 420 380">
+  <rect x="0" y="0" width="420" height="380" fill="#fcfcfd"/>
+  <rect x="20" y="20" width="160" height="100" fill="#eef2ff" stroke="#3e63dd" stroke-width="2" stroke-linejoin="miter"/>
+  <ellipse cx="280" cy="70" rx="60" ry="40" fill="none" stroke="#30a46c" stroke-width="2.5"/>
+  <line x1="40" y1="180" x2="220" y2="180" stroke="#1b1c1f" stroke-width="2" stroke-linecap="round"/>
+  <path d="M 220 180 L 210.99 184.34 M 220 180 L 210.99 175.66" fill="none" stroke="#1b1c1f" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 260 140 L 275 152.5 Q 290 165 305 157.5 L 320 150" fill="none" stroke="#e5484d" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="20" y="230" width="180" height="120" rx="8" ry="8" fill="#fef08a" stroke="rgba(0,0,0,0.14)" stroke-width="1"/>
+  <text x="32" y="242" fill="#1b1c1f" font-family="Noto Sans, sans-serif" font-size="15" dominant-baseline="text-before-edge">
+    <tspan x="32" y="242">Sprint review</tspan>
+  </text>
+  <text x="230" y="240" fill="#1b1c1f" font-family="Noto Sans, sans-serif" font-size="18" dominant-baseline="text-before-edge">
+    <tspan x="230" y="240">Hello Inkroom</tspan>
+  </text>
+</svg>

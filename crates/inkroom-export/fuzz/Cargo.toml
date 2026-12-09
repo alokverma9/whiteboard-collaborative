@@ -1,0 +1,22 @@
+[package]
+name = "inkroom-export-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+inkroom-export = { path = ".." }
+yrs = "0.28.2"
+
+[[bin]]
+name = "svg_writer"
+path = "fuzz_targets/svg_writer.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

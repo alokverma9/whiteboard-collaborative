@@ -15,9 +15,13 @@ Collaborative whiteboards often degrade on large boards, lose edits on flaky net
 
 ## Screenshots
 
-| Collaborative Canvas Editor | Boards Dashboard |
+| Light Theme (Canvas Editor) | Dark Theme (Canvas Editor) |
 |---|---|
-| ![Collaborative canvas editor with live cursors](docs/assets/editor-collab.png) | ![Boards dashboard](docs/assets/dashboard.png) |
+| ![Collaborative canvas editor in light theme](docs/assets/editor-collab.png) | ![Collaborative canvas editor in dark theme](docs/assets/editor-collab-dark.png) |
+
+| Boards Dashboard |
+|---|
+| ![Boards dashboard](docs/assets/dashboard.png) |
 
 ## Architecture
 

@@ -12,4 +12,19 @@ description = "WebSocket load and soak test generator for Inkroom."
 workspace = true
 
 [dependencies]
+anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+hdrhistogram.workspace = true
 inkroom-core.workspace = true
+inkroom-realtime.workspace = true
+jsonwebtoken.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+uuid.workspace = true
+yrs.workspace = true

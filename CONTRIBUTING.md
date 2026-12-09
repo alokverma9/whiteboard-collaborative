@@ -13,6 +13,7 @@ Thank you for your interest in contributing to Inkroom!
 
 ```bash
 cp .env.example .env
+set -a && source .env && set +a
 docker compose -f docker/compose.yml up -d db
 cargo run -p inkroom-server -- migrate
 cargo run -p inkroom-server

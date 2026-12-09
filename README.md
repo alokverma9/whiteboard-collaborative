@@ -92,6 +92,7 @@ docker compose -f docker/compose.yml up -d db
 ### 2. Run database migrations & start the Rust server
 
 ```bash
+set -a && source .env && set +a
 cargo run -p inkroom-server -- migrate
 cargo run -p inkroom-server
 ```

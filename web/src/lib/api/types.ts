@@ -140,3 +140,22 @@ export const RestoreVersionResponseSchema = z.object({
   preRestoreVersionId: z.uuid(),
 });
 export type RestoreVersionResponse = z.infer<typeof RestoreVersionResponseSchema>;
+
+export type ExportScope = "all" | "bounds";
+export type ExportBackground = "transparent" | "white" | "dark";
+
+export interface ExportBounds {
+  readonly x: number;
+  readonly y: number;
+  readonly w: number;
+  readonly h: number;
+}
+
+export interface ExportBoardInput {
+  readonly format: ExportFormat;
+  readonly scope: ExportScope;
+  readonly bounds?: ExportBounds;
+  readonly scale: number;
+  readonly background: ExportBackground;
+  readonly versionId?: string | null;
+}

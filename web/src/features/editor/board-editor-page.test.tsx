@@ -224,6 +224,7 @@ describe("BoardEditorPage chrome & shortcuts", () => {
       createVersion: () => Promise.reject(new Error("unused")),
       getVersionSnapshot: () => Promise.reject(new Error("unused")),
       restoreVersion: () => Promise.reject(new Error("unused")),
+      exportBoard: () => Promise.reject(new Error("unused")),
       createWsTicket: vi.fn((boardId: string) =>
         Promise.resolve({
           ticket: "live-ticket",
@@ -446,6 +447,7 @@ describe("BoardEditorPage chrome & shortcuts", () => {
       createVersion: () => Promise.reject(new Error("unused")),
       getVersionSnapshot: () => Promise.reject(new Error("unused")),
       restoreVersion: () => Promise.reject(new Error("unused")),
+      exportBoard: () => Promise.reject(new Error("unused")),
       createWsTicket: () =>
         Promise.resolve({
           ticket: "presence-ticket",
@@ -601,6 +603,7 @@ describe("BoardEditorPage chrome & shortcuts", () => {
       createVersion: () => Promise.reject(new Error("unused")),
       getVersionSnapshot: () => Promise.reject(new Error("unused")),
       restoreVersion: () => Promise.reject(new Error("unused")),
+      exportBoard: () => Promise.reject(new Error("unused")),
       createWsTicket: () =>
         Promise.resolve({
           ticket: "acl-ticket",
@@ -780,6 +783,7 @@ describe("BoardEditorPage chrome & shortcuts", () => {
       createVersion: () => Promise.reject(new Error("unused")),
       getVersionSnapshot: () => Promise.reject(new Error("unused")),
       restoreVersion: () => Promise.reject(new Error("unused")),
+      exportBoard: () => Promise.reject(new Error("unused")),
       createWsTicket: () =>
         Promise.resolve({
           ticket: "t-offline",

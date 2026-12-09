@@ -445,3 +445,32 @@ export const LEGAL_CONTENT = {
     "We store your Clerk user ID and display name, and your boards. We don't store your email address.",
   terms: "This is a demonstration project provided as is.",
 } as const;
+
+export const EXPORT_CONTENT = {
+  title: "Export board",
+  description: "Download a crisp vector or raster copy of this board.",
+  formatLabel: "Format",
+  formats: {
+    png: "PNG",
+    svg: "SVG",
+    pdf: "PDF",
+  },
+  proBadge: "Pro",
+  pdfUpgradeHint: "PDF export is available on Pro and Team plans.",
+  upgradeLink: "View plans",
+  backgroundLabel: "Background",
+  backgrounds: {
+    white: "Light",
+    dark: "Dark",
+    transparent: "Transparent",
+  },
+  scaleLabel: "Scale",
+  scales: [1, 2, 3] as const,
+  download: "Download",
+  exporting: "Exporting…",
+  cancel: "Cancel",
+  successToast: (format: string) => `Exported ${format.toUpperCase()} file.`,
+  busyError: "Export workers are busy. Please try again in a moment.",
+  pixelCapError: "Export dimensions exceed the 40 MP limit. Try a smaller scale.",
+  genericError: "Export failed. Please try again.",
+} as const;

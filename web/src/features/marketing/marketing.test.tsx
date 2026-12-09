@@ -99,6 +99,7 @@ function makeMockApi(overrides: Partial<ApiClient> = {}): ApiClient {
     createVersion: () => Promise.reject(new Error("unused")),
     getVersionSnapshot: () => Promise.reject(new Error("unused")),
     restoreVersion: () => Promise.reject(new Error("unused")),
+    exportBoard: () => Promise.reject(new Error("unused")),
     ...overrides,
   };
 }

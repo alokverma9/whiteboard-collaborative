@@ -1195,4 +1195,99 @@ test.describe.serial("Two-user realtime collaboration (Phase 08)", () => {
       await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
     }
   });
+
+  test("Scenario 8: Export SVG, PNG, and PDF with hostile text escaped", async ({ browser }) => {
+    const readDownloadBytes = async (download: {
+      createReadStream(): Promise<AsyncIterable<Uint8Array>>;
+    }): Promise<Uint8Array> => {
+      const stream = await download.createReadStream();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      for await (const chunk of stream) {
+        chunks.push(chunk);
+        total += chunk.byteLength;
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return merged;
+    };
+
+    harness.setUserPlan(userAId, "pro");
+    const boardId = await createSharedBoard("Scenario 8 Export Board");
+    const peerA = await openUserContext(browser, harness, {
+      id: userAId,
+      name: "Alice",
+      jwt: jwtA,
+    });
+
+    try {
+      await peerA.page.goto(`/b/${boardId}`);
+      await expect(peerA.page.getByTestId("connection-status-chip")).toHaveText("Connected");
+
+      const canvasA = peerA.page.getByLabel("Interactive whiteboard canvas");
+      const box = await canvasA.boundingBox();
+      expect(box).not.toBeNull();
+      if (box === null) return;
+      const cx = box.x + box.width / 2;
+      const cy = box.y + box.height / 2;
+
+      // Draw a rectangle and add hostile text
+      await peerA.page.keyboard.press("r");
+      await peerA.page.mouse.move(cx - 120, cy - 60);
+      await peerA.page.mouse.down();
+      await peerA.page.mouse.move(cx - 20, cy + 40, { steps: 4 });
+      await peerA.page.mouse.up();
+
+      await peerA.page.keyboard.press("t");
+      await peerA.page.mouse.click(cx + 40, cy - 20);
+      const editor = peerA.page.getByLabel("Edit canvas text");
+      await expect(editor).toBeVisible();
+      await editor.fill("<script>alert(1)</script>");
+      await editor.press("Escape");
+
+      // Wait briefly for batched Yjs update to reach server room
+      await peerA.page.waitForTimeout(200);
+
+      // 1. Export SVG and verify hostile text is escaped
+      await peerA.page.getByTestId("export-button").click();
+      await peerA.page.getByTestId("export-format-svg").click();
+      const [svgDownload] = await Promise.all([
+        peerA.page.waitForEvent("download"),
+        peerA.page.getByTestId("export-download-submit").click(),
+      ]);
+      const svgContent = new TextDecoder().decode(await readDownloadBytes(svgDownload));
+      expect(svgContent).toContain("<svg");
+      expect(svgContent.toLowerCase()).not.toContain("<script");
+      expect(svgContent.toLowerCase()).not.toContain("url(");
+      expect(svgContent).toContain("&lt;script&gt;");
+
+      // 2. Export PNG
+      await peerA.page.getByTestId("export-button").click();
+      await peerA.page.getByTestId("export-format-png").click();
+      const [pngDownload] = await Promise.all([
+        peerA.page.waitForEvent("download"),
+        peerA.page.getByTestId("export-download-submit").click(),
+      ]);
+      const pngBytes = await readDownloadBytes(pngDownload);
+      expect(Array.from(pngBytes.subarray(0, 4))).toEqual([0x89, 0x50, 0x4e, 0x47]);
+
+      // 3. Export PDF (Pro plan)
+      await peerA.page.getByTestId("export-button").click();
+      await peerA.page.getByTestId("export-format-pdf").click();
+      const [pdfDownload] = await Promise.all([
+        peerA.page.waitForEvent("download"),
+        peerA.page.getByTestId("export-download-submit").click(),
+      ]);
+      const pdfBytes = await readDownloadBytes(pdfDownload);
+      expect(new TextDecoder().decode(pdfBytes.subarray(0, 5))).toBe("%PDF-");
+    } finally {
+      harness.setUserPlan(userAId, "free");
+      await peerA.context.close();
+      await harness.deleteBoard(jwtA, boardId).catch(() => undefined);
+    }
+  });
 });

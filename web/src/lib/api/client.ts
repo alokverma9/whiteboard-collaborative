@@ -20,6 +20,7 @@ import {
   type CollaboratorRole,
   type CreateShareLinkInput,
   type CreateShareLinkResponse,
+  type ExportBoardInput,
   type ListBoardsResponse,
   type MeResponse,
   type PlansResponse,
@@ -148,6 +149,7 @@ export interface ApiClient {
     signal?: AbortSignal,
   ) => Promise<Uint8Array>;
   restoreVersion: (boardId: string, versionId: string) => Promise<RestoreVersionResponse>;
+  exportBoard: (boardId: string, input: ExportBoardInput, signal?: AbortSignal) => Promise<Blob>;
 }
 
 export function normalizeBaseUrl(rawUrl: string | undefined): string {
@@ -409,5 +411,14 @@ export function createApiClient({
           method: "POST",
         },
       ),
+    exportBoard: async (boardId, input, signal) => {
+      const res = await requestRaw(`/api/v1/boards/${encodeURIComponent(boardId)}/exports`, {
+        auth: true,
+        method: "POST",
+        body: input,
+        ...(signal !== undefined ? { signal } : {}),
+      });
+      return res.blob();
+    },
   };
 }

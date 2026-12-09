@@ -24,11 +24,12 @@ import { Tooltip } from "../../components/ui/tooltip";
 import { useOptionalApi } from "../../lib/api/api-context";
 import { ApiError } from "../../lib/api/client";
 import { describeApiError } from "../../lib/api/error-messages";
-import type { Board, BoardVersion } from "../../lib/api/types";
+import type { Board, BoardVersion, ExportFormat } from "../../lib/api/types";
 import { useAuthSession } from "../../lib/auth/auth-context";
 import {
   EDITOR_CONTENT,
   ERROR_CONTENT,
+  NAV_CONTENT,
   SHARE_CONTENT,
   VERSION_HISTORY_CONTENT,
 } from "../../lib/content/strings";
@@ -46,6 +47,7 @@ import {
 import { BoardWsProvider, type ConnectionStatus, type WebSocketLike } from "../../lib/ws";
 import { PresenceSendThrottler, presenceColorForUser, type RemotePeerInfo } from "../presence";
 import { ShareDialog } from "../sharing/share-dialog";
+import { ExportDialog } from "../export/export-dialog";
 import { VersionHistoryPanel } from "../versions/version-history-panel";
 import { resolveVersionDisplayLabel } from "../versions/version-label";
 import { BoardController } from "./canvas-controller";
@@ -127,6 +129,11 @@ export function BoardEditorPage({
     readonly label: string;
   } | null>(null);
   const [hasVersionHistory, setHasVersionHistory] = useState(true);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [allowedExportFormats, setAllowedExportFormats] = useState<readonly ExportFormat[]>([
+    "png",
+    "svg",
+  ]);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus | null>(null);
   const [remoteCollaborators, setRemoteCollaborators] = useState<readonly RemotePeerInfo[]>([]);
   const [localPresenceUser, setLocalPresenceUser] = useState<{
@@ -502,6 +509,7 @@ export function BoardEditorPage({
             maxDocBytes: me.limits.maxDocBytes,
           };
           setHasVersionHistory(me.limits.versionHistoryDays !== null || me.limits.configurable);
+          setAllowedExportFormats(me.limits.exportFormats);
           evaluateDocCap();
           setLocalPresenceUser({
             id: me.id,
@@ -997,6 +1005,20 @@ export function BoardEditorPage({
 
         {boardMeta !== null && !accessRevoked && (
           <>
+            <Tooltip content={NAV_CONTENT.exportLabel}>
+              <button
+                type="button"
+                aria-label={NAV_CONTENT.exportLabel}
+                onClick={() => {
+                  setExportOpen(true);
+                }}
+                data-testid="export-button"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-ink-muted transition-colors hover:bg-surface-2 hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent cursor-pointer"
+              >
+                <Download className="h-4 w-4" strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            </Tooltip>
+
             <Tooltip content={VERSION_HISTORY_CONTENT.button}>
               <button
                 type="button"
@@ -1167,6 +1189,17 @@ export function BoardEditorPage({
           onOpenChange={setShareOpen}
           board={boardMeta}
           currentUserId={localPresenceUser?.id ?? null}
+        />
+      )}
+
+      {boardMeta !== null && !accessRevoked && (
+        <ExportDialog
+          open={exportOpen}
+          onOpenChange={setExportOpen}
+          boardId={boardMeta.id}
+          boardTitle={boardMeta.title}
+          allowedFormats={allowedExportFormats}
+          versionId={previewVersion?.id ?? null}
         />
       )}
 

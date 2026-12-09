@@ -1,0 +1,82 @@
+name: Nightly Loadtest
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  loadtest:
+    name: Short load regression guard
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions:
+      contents: read
+    services:
+      postgres:
+        image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+        env:
+          POSTGRES_USER: inkroom
+          POSTGRES_PASSWORD: inkroom
+          POSTGRES_DB: inkroom
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U inkroom -d inkroom"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: "1.99.1"
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build release binaries
+        env:
+          SQLX_OFFLINE: "true"
+        run: cargo build --release -p inkroom-server -p inkroom-loadtest
+
+      - name: Apply migrations
+        env:
+          DATABASE_URL: postgres://inkroom:inkroom@127.0.0.1:5432/inkroom
+        run: ./target/release/inkroom-server migrate
+
+      - name: Run 30s load regression guard (10 rooms x 10 clients)
+        env:
+          DATABASE_URL: postgres://inkroom:inkroom@127.0.0.1:5432/inkroom
+        run: |
+          ./target/release/inkroom-loadtest \
+            --spawn-local \
+            --server-bin ./target/release/inkroom-server \
+            --rooms 10 \
+            --clients-per-room 10 \
+            --duration 30s \
+            --draw-rate 5/s \
+            --cursor-rate 20/s \
+            --rss-interval 5s \
+            --max-broadcast-p99-ms 250 \
+            --max-cursor-p95-ms 100 \
+            --max-resync-p95-ms 500 \
+            --max-rss-mib 256 \
+            --json-out loadtest-nightly.json
+
+      - name: Upload loadtest report
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6a5f4dc0d63ff39b3a36d21ca84 # v6.0.0
+        with:
+          name: nightly-loadtest-report
+          path: loadtest-nightly.json
+          retention-days: 14

@@ -50,6 +50,8 @@ import { VersionHistoryPanel } from "../versions/version-history-panel";
 import { resolveVersionDisplayLabel } from "../versions/version-label";
 import { BoardController } from "./canvas-controller";
 import { ConnectionStatusChip } from "./connection-status-chip";
+import { DevPerfOverlay } from "./dev-perf-overlay";
+import { populateBenchmarkScene } from "./benchmark-scene";
 import { useEditorStore, type ToolId } from "./editor-store";
 import { EditorToolbar } from "./editor-toolbar";
 import { ShortcutsDialog } from "./shortcuts-dialog";
@@ -1137,6 +1139,20 @@ export function BoardEditorPage({
       <div className="pointer-events-none absolute bottom-4 left-1/2 z-10 -translate-x-1/2">
         <EditorToolbar onUndo={handleUndo} onRedo={handleRedo} />
       </div>
+
+      {(import.meta.env.DEV ||
+        (typeof window !== "undefined" &&
+          new URLSearchParams(window.location.search).get("perf") === "1")) && (
+        <DevPerfOverlay
+          getStats={() => controllerRef.current?.getRenderStats() ?? null}
+          onSeed20k={() => {
+            const ctrl = controllerRef.current;
+            if (ctrl !== null) {
+              populateBenchmarkScene(ctrl.doc, 20_000, userId ?? "bench-user");
+            }
+          }}
+        />
+      )}
 
       <ShortcutsDialog
         open={shortcutsOpen}

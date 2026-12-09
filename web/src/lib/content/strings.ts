@@ -288,6 +288,16 @@ export const EDITOR_CONTENT = {
     limitReached:
       "This board has reached its object limit. Delete some objects or upgrade to keep drawing.",
   },
+  perfOverlay: {
+    title: "Perf",
+    fpsLabel: "FPS",
+    frameLabel: "Frame",
+    visibleLabel: "Visible",
+    cacheLabel: "Cache",
+    cacheHit: "hit",
+    cacheMiss: "miss",
+    seed20k: "Seed 20k",
+  },
   shortcutsDialog: {
     title: "Keyboard shortcuts",
     description: "Navigate, draw, and arrange objects without leaving the keyboard.",

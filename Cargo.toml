@@ -51,7 +51,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["server"] }
 hyper-util = { version = "0.1.21", features = ["server-auto", "server-graceful", "service", "tokio"] }
 insta = "1.49.0"
-jsonwebtoken = "9.3.1"
+jsonwebtoken = { version = "10.4.0", features = ["aws_lc_rs"] }
 metrics = "0.25.1"
 metrics-exporter-prometheus = { version = "0.19.0", default-features = false }
 mimalloc = "0.1.52"

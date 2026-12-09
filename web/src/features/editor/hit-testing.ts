@@ -1,4 +1,4 @@
-import type { BoardObject } from "../../lib/crdt";
+import { compareZIndex, type BoardObject } from "../../lib/crdt";
 import {
   BoardSpatialIndex,
   hitTestObject,
@@ -10,9 +10,11 @@ import type { StrokePointCache } from "../../lib/render";
 /**
  * Find the topmost object in z-order at `worldPt`, preferring exact edge/filled
  * hits on pass 1 and falling back to hollow shape interiors on pass 2.
+ * Uses `spatialIndex` + `objectsById` so hit-testing is O(log N + K log K)
+ * instead of scanning all board objects.
  */
 export function findTopObjectAtPoint(
-  objects: readonly BoardObject[],
+  objectsById: ReadonlyMap<string, BoardObject>,
   spatialIndex: BoardSpatialIndex,
   strokeCache: StrokePointCache,
   worldPt: Point,
@@ -24,12 +26,13 @@ export function findTopObjectAtPoint(
   }
 
   const orderedCandidates: BoardObject[] = [];
-  for (let i = objects.length - 1; i >= 0; i -= 1) {
-    const obj = objects[i];
-    if (obj !== undefined && candidateIds.has(obj.id)) {
+  for (const id of candidateIds) {
+    const obj = objectsById.get(id);
+    if (obj !== undefined) {
       orderedCandidates.push(obj);
     }
   }
+  orderedCandidates.sort((a, b) => compareZIndex(b.z, a.z));
 
   for (const allowHollowInterior of [false, true]) {
     for (const obj of orderedCandidates) {

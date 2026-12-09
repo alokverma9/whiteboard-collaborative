@@ -11,6 +11,8 @@ import {
   getHighestZ,
   getObjectsMap,
   readAllObjects,
+  readObject,
+  sortByZOrder,
   updateObject,
   type BoardObject,
   type BoardObjectPatch,
@@ -45,6 +47,7 @@ import {
   type EphemeralDraft,
   type RemoteLiveStrokeDraft,
   type RemoteSelectionOverlay,
+  type RenderFrameStats,
   type RenderSceneState,
 } from "../../lib/render";
 import {
@@ -290,7 +293,8 @@ export class BoardController {
   private readonly authorId: string;
   private readonly onObjectsChanged?: () => void;
 
-  private objects: readonly BoardObject[] = [];
+  private objectsById = new Map<string, BoardObject>();
+  private sortedObjectsCache: readonly BoardObject[] | null = null;
   private previewObjects: readonly BoardObject[] | null = null;
   private previewSpatialIndex: BoardSpatialIndex | null = null;
   private objectHashMap = new Map<number, BoardObject>();
@@ -313,8 +317,10 @@ export class BoardController {
   private presenceFadeTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
-  private readonly handleDocUpdate = (): void => {
-    this.syncObjectsFromDoc();
+  private readonly handleObjectsDeepChange = (
+    events: Y.YEvent<Y.AbstractType<unknown>>[],
+  ): void => {
+    this.applyObjectsObserverEvents(events);
   };
 
   private readonly handleUndoChange = (): void => {
@@ -340,7 +346,7 @@ export class BoardController {
     });
 
     this.renderer = new BoardRenderer(canvas, () => this.getRenderSceneState());
-    this.doc.on("afterTransaction", this.handleDocUpdate);
+    getObjectsMap(this.doc).observeDeep(this.handleObjectsDeepChange);
     this.undoManager.on("stack-item-added", this.handleUndoChange);
     this.undoManager.on("stack-item-popped", this.handleUndoChange);
     this.undoManager.on("stack-cleared", this.handleUndoChange);
@@ -369,7 +375,7 @@ export class BoardController {
     }
     this.remoteLiveStrokes.clear();
     this.presenceManager.clear();
-    this.doc.off("afterTransaction", this.handleDocUpdate);
+    getObjectsMap(this.doc).unobserveDeep(this.handleObjectsDeepChange);
     this.undoManager.off("stack-item-added", this.handleUndoChange);
     this.undoManager.off("stack-item-popped", this.handleUndoChange);
     this.undoManager.off("stack-cleared", this.handleUndoChange);
@@ -538,15 +544,26 @@ export class BoardController {
     } else {
       this.previewSpatialIndex = null;
     }
-    this.renderer.markDirty();
+    this.renderer.invalidateAll();
+  }
+
+  getRenderStats(): RenderFrameStats {
+    return this.renderer.getLastRenderStats();
+  }
+
+  private getSortedObjects(): readonly BoardObject[] {
+    if (this.sortedObjectsCache === null) {
+      this.sortedObjectsCache = sortByZOrder(Array.from(this.objectsById.values()));
+    }
+    return this.sortedObjectsCache;
   }
 
   getObjects(): readonly BoardObject[] {
-    return this.objects;
+    return this.getSortedObjects();
   }
 
   getObjectById(id: string): BoardObject | null {
-    return this.objects.find((obj) => obj.id === id) ?? null;
+    return this.objectsById.get(id) ?? null;
   }
 
   getLastRejectedCount(): number {
@@ -595,12 +612,18 @@ export class BoardController {
     if (state.selectedIds.size === 0) {
       return [];
     }
-    const selected = this.objects.filter((obj) => state.selectedIds.has(obj.id));
+    const selected: BoardObject[] = [];
+    for (const id of state.selectedIds) {
+      const obj = this.objectsById.get(id);
+      if (obj !== undefined) {
+        selected.push(obj);
+      }
+    }
     if (selected.length === 0) {
       return [];
     }
 
-    const highest = getHighestZ(this.objects);
+    const highest = getHighestZ(this.getSortedObjects());
     const zKeys = generateNKeysBetween(highest, null, selected.length);
     const createdIds: string[] = [];
 
@@ -623,7 +646,7 @@ export class BoardController {
     if (state.readOnly || state.selectedIds.size === 0) {
       return;
     }
-    const updates = computeZOrderUpdates(this.objects, state.selectedIds, direction);
+    const updates = computeZOrderUpdates(this.getSortedObjects(), state.selectedIds, direction);
     if (updates.size === 0) {
       return;
     }
@@ -643,8 +666,9 @@ export class BoardController {
     }
     this.undoManager.stopCapturing();
     this.doc.transact(() => {
-      for (const obj of this.objects) {
-        if (!state.selectedIds.has(obj.id)) continue;
+      for (const id of state.selectedIds) {
+        const obj = this.objectsById.get(id);
+        if (obj === undefined) continue;
         if (obj.type === "stroke" || obj.type === "text") {
           updateObject(this.doc, obj.id, { color }, LOCAL_ORIGIN);
         } else if (obj.type !== "sticky") {
@@ -662,8 +686,9 @@ export class BoardController {
     }
     this.undoManager.stopCapturing();
     this.doc.transact(() => {
-      for (const obj of this.objects) {
-        if (!state.selectedIds.has(obj.id)) continue;
+      for (const id of state.selectedIds) {
+        const obj = this.objectsById.get(id);
+        if (obj === undefined) continue;
         if (obj.type === "rect" || obj.type === "ellipse") {
           updateObject(this.doc, obj.id, { fill }, LOCAL_ORIGIN);
         }
@@ -679,8 +704,9 @@ export class BoardController {
     }
     this.undoManager.stopCapturing();
     this.doc.transact(() => {
-      for (const obj of this.objects) {
-        if (!state.selectedIds.has(obj.id)) continue;
+      for (const id of state.selectedIds) {
+        const obj = this.objectsById.get(id);
+        if (obj === undefined) continue;
         if (obj.type === "sticky") {
           updateObject(this.doc, obj.id, { color }, LOCAL_ORIGIN);
         }
@@ -696,8 +722,9 @@ export class BoardController {
     }
     this.undoManager.stopCapturing();
     this.doc.transact(() => {
-      for (const obj of this.objects) {
-        if (!state.selectedIds.has(obj.id)) continue;
+      for (const id of state.selectedIds) {
+        const obj = this.objectsById.get(id);
+        if (obj === undefined) continue;
         if (obj.type === "stroke") {
           updateObject(this.doc, obj.id, { width }, LOCAL_ORIGIN);
         } else if (
@@ -721,8 +748,9 @@ export class BoardController {
     this.undoManager.stopCapturing();
     const fontSans = this.getTextFontSans();
     this.doc.transact(() => {
-      for (const obj of this.objects) {
-        if (!state.selectedIds.has(obj.id)) continue;
+      for (const id of state.selectedIds) {
+        const obj = this.objectsById.get(id);
+        if (obj === undefined) continue;
         if (obj.type === "text") {
           const box = measureTextBox(obj.text, fontSize, fontSans);
           updateObject(this.doc, obj.id, { fontSize, w: box.w, h: box.h }, LOCAL_ORIGIN);
@@ -1201,8 +1229,9 @@ export class BoardController {
           const box = rectToBBox(rect);
           const hitIds = this.spatialIndex.queryBBox(box);
           const nextSelected = gesture.additive ? new Set(state.selectedIds) : new Set<string>();
-          for (const obj of this.objects) {
-            if (hitIds.has(obj.id) && boxesIntersect(getObjectBBox(obj), box)) {
+          for (const id of hitIds) {
+            const obj = this.objectsById.get(id);
+            if (obj !== undefined && boxesIntersect(getObjectBBox(obj), box)) {
               nextSelected.add(obj.id);
             }
           }
@@ -1222,7 +1251,7 @@ export class BoardController {
     const screen = this.getLocalScreenPoint(e);
     const worldPt = screenToWorld(state.camera, screen.x, screen.y);
     const hit = findTopObjectAtPoint(
-      this.objects,
+      this.objectsById,
       this.spatialIndex,
       this.renderer.getStrokeCache(),
       worldPt,
@@ -1270,7 +1299,13 @@ export class BoardController {
 
     // 1. Check resize handles on existing selection first
     if (state.selectedIds.size > 0) {
-      const selectedObjects = this.objects.filter((o) => state.selectedIds.has(o.id));
+      const selectedObjects: BoardObject[] = [];
+      for (const id of state.selectedIds) {
+        const obj = this.objectsById.get(id);
+        if (obj !== undefined) {
+          selectedObjects.push(obj);
+        }
+      }
       const selRect = getSelectionRect(selectedObjects);
       if (selRect !== null) {
         const handle = hitTestResizeHandle(selRect, worldPt, 8 / state.camera.zoom);
@@ -1300,7 +1335,7 @@ export class BoardController {
 
     // 2. Hit test objects front-to-back
     const hit = findTopObjectAtPoint(
-      this.objects,
+      this.objectsById,
       this.spatialIndex,
       this.renderer.getStrokeCache(),
       worldPt,
@@ -1318,8 +1353,9 @@ export class BoardController {
       }
       const nextSelected = useEditorStore.getState().selectedIds;
       const initialBoxes = new Map<string, Rect>();
-      for (const obj of this.objects) {
-        if (nextSelected.has(obj.id)) {
+      for (const id of nextSelected) {
+        const obj = this.objectsById.get(id);
+        if (obj !== undefined) {
           initialBoxes.set(obj.id, { x: obj.x, y: obj.y, w: obj.w, h: obj.h });
         }
       }
@@ -1515,17 +1551,102 @@ export class BoardController {
     }, LOCAL_ORIGIN);
   }
 
+  private applyObjectsObserverEvents(events: Y.YEvent<Y.AbstractType<unknown>>[]): void {
+    const objectsMap = getObjectsMap(this.doc);
+    const changedIds = new Set<string>();
+    for (const ev of events) {
+      if (ev.path.length === 0 && ev instanceof Y.YMapEvent) {
+        for (const key of ev.keysChanged) {
+          if (typeof key === "string") {
+            changedIds.add(key);
+          }
+        }
+      } else {
+        const first = ev.path[0];
+        if (typeof first === "string") {
+          changedIds.add(first);
+        }
+      }
+    }
+
+    if (changedIds.size === 0) {
+      return;
+    }
+
+    if (changedIds.size > 500 && changedIds.size > this.objectsById.size * 0.4) {
+      this.syncObjectsFromDoc();
+      return;
+    }
+
+    let anyChanged = false;
+    for (const id of changedIds) {
+      const raw = objectsMap.get(id);
+      const parsed = raw !== undefined ? readObject(id, raw) : null;
+      const previous = this.objectsById.get(id);
+
+      if (parsed === null) {
+        if (previous !== undefined) {
+          this.objectsById.delete(id);
+          this.objectHashMap.delete(hashObjectId(id));
+          this.knownObjectIds.delete(id);
+          this.transformOverrides.delete(id);
+          this.renderer.pruneObject(id);
+          const removedBox = this.spatialIndex.remove(id);
+          if (removedBox !== null) {
+            this.renderer.invalidateWorldRegion(removedBox);
+          }
+          anyChanged = true;
+        } else if (raw !== undefined) {
+          this.lastRejectedCount += 1;
+        }
+      } else {
+        const wasKnown = this.knownObjectIds.has(id);
+        this.objectsById.set(id, parsed);
+        this.objectHashMap.set(hashObjectId(id), parsed);
+        this.knownObjectIds.add(id);
+        const dirtyBox = this.spatialIndex.upsert(parsed);
+        this.renderer.invalidateWorldRegion(dirtyBox);
+        if (parsed.type === "stroke" && !wasKnown && this.remoteLiveStrokes.size > 0) {
+          this.clearMatchingRemoteLiveStrokes(parsed);
+        }
+        anyChanged = true;
+      }
+    }
+
+    if (!anyChanged) {
+      return;
+    }
+
+    this.sortedObjectsCache = null;
+    this.pruneExpiredLiveStrokes(Date.now());
+
+    const state = useEditorStore.getState();
+    state.setObjectCount(this.objectsById.size);
+    state.setHistoryFlags(this.undoManager.canUndo(), this.undoManager.canRedo());
+    if (state.editingObjectId !== null && !this.objectsById.has(state.editingObjectId)) {
+      state.setEditingObjectId(null);
+    }
+    this.clearOrphanSelection();
+
+    this.renderer.markDirty();
+    this.onObjectsChanged?.();
+  }
+
   private syncObjectsFromDoc(): void {
     const { valid, rejectedCount } = readAllObjects(this.doc);
     this.lastRejectedCount = rejectedCount;
-    this.objects = valid;
+    this.sortedObjectsCache = valid;
+    const nextById = new Map<string, BoardObject>();
     const nextHashMap = new Map<number, BoardObject>();
+    const activeIds = new Set<string>();
     for (const obj of valid) {
+      nextById.set(obj.id, obj);
       nextHashMap.set(hashObjectId(obj.id), obj);
+      activeIds.add(obj.id);
     }
+    this.objectsById = nextById;
     this.objectHashMap = nextHashMap;
     this.spatialIndex.rebuild(valid);
-    const activeIds = new Set(valid.map((o) => o.id));
     this.renderer.pruneCache(activeIds);
 
     // Replace matching remote live ephemeral strokes as soon as the committed stroke lands.
@@ -1554,7 +1675,7 @@ export class BoardController {
     }
     this.clearOrphanSelection();
 
-    this.renderer.markDirty();
+    this.renderer.invalidateAll();
     this.onObjectsChanged?.();
   }
 
@@ -1683,10 +1804,9 @@ export class BoardController {
   private clearOrphanSelection(): void {
     const state = useEditorStore.getState();
     if (state.selectedIds.size === 0) return;
-    const active = new Set(this.objects.map((o) => o.id));
     const kept = new Set<string>();
     state.selectedIds.forEach((id) => {
-      if (active.has(id)) kept.add(id);
+      if (this.objectsById.has(id)) kept.add(id);
     });
     if (kept.size !== state.selectedIds.size) {
       state.setSelection(kept);
@@ -1709,19 +1829,6 @@ export class BoardController {
       };
     }
 
-    let renderObjects = this.objects;
-    let overrideHashMap: Map<number, BoardObject> | null = null;
-
-    if (this.transformOverrides.size > 0) {
-      overrideHashMap = new Map<number, BoardObject>();
-      renderObjects = this.objects.map((obj) => {
-        const override = this.transformOverrides.get(obj.id);
-        const resolved = override !== undefined ? { ...obj, ...override } : obj;
-        overrideHashMap?.set(hashObjectId(resolved.id), resolved);
-        return resolved;
-      });
-    }
-
     const remoteLiveStrokes =
       this.remoteLiveStrokes.size > 0 ? this.getRemoteLiveStrokes() : undefined;
 
@@ -1737,13 +1844,14 @@ export class BoardController {
     );
     this.schedulePresenceFade(presenceSnapshot.nextFadeDelayMs);
 
-    const lookupMap = overrideHashMap ?? this.objectHashMap;
     const remoteSelections: RemoteSelectionOverlay[] = [];
     for (const sel of presenceSnapshot.selections) {
-      const obj = lookupMap.get(sel.objectHash);
+      const obj = this.objectHashMap.get(sel.objectHash);
       if (obj !== undefined) {
+        const override = this.transformOverrides.get(obj.id);
+        const resolved = override !== undefined ? ({ ...obj, ...override } as BoardObject) : obj;
         remoteSelections.push({
-          object: obj,
+          object: resolved,
           name: sel.name,
           color: sel.color,
           labelTextColor: sel.labelTextColor,
@@ -1752,7 +1860,8 @@ export class BoardController {
     }
 
     return {
-      objects: renderObjects,
+      objectsById: this.objectsById,
+      ...(this.transformOverrides.size > 0 ? { transformOverrides: this.transformOverrides } : {}),
       spatialIndex: this.spatialIndex,
       camera: state.camera,
       selectedIds: state.selectedIds,

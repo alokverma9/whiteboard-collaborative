@@ -323,7 +323,9 @@ describe("BoardEditorPage chrome & shortcuts", () => {
         activeSocket.onmessage?.({ data: remoteUpdateFrame.slice().buffer } as MessageEvent);
       }
     });
-    expect(ctrlRef.current?.getObjects().map((o) => o.id)).toEqual(["remote-shape"]);
+    await waitFor(() => {
+      expect(ctrlRef.current?.getObjects().map((o) => o.id)).toEqual(["remote-shape"]);
+    });
 
     expect(screen.getByRole("button", { name: EDITOR_CONTENT.undoLabel })).toBeDisabled();
     expect(screen.getByRole("button", { name: EDITOR_CONTENT.redoLabel })).toBeDisabled();
@@ -344,7 +346,9 @@ describe("BoardEditorPage chrome & shortcuts", () => {
     });
 
     fireEvent.keyDown(window, { key: "z", ctrlKey: true });
-    expect(ctrlRef.current?.getObjects().map((o) => o.id)).toEqual(["remote-shape"]);
+    await waitFor(() => {
+      expect(ctrlRef.current?.getObjects().map((o) => o.id)).toEqual(["remote-shape"]);
+    });
     expect(screen.getByRole("button", { name: EDITOR_CONTENT.undoLabel })).toBeDisabled();
     expect(screen.getByRole("button", { name: EDITOR_CONTENT.redoLabel })).toBeEnabled();
 

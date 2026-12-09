@@ -187,4 +187,48 @@ describe("bounds, hit testing, and spatial index", () => {
     expect(visible.size).toBe(9);
     expect(getObjectBBox(objects[0] as BoardObject).minX).toBe(-3);
   });
+
+  it("supports incremental O(log N) upsert and remove without rebuilding", () => {
+    const index = new BoardSpatialIndex();
+    const objA: BoardObject = {
+      id: "a",
+      type: "rect",
+      x: 10,
+      y: 10,
+      w: 50,
+      h: 40,
+      rotation: 0,
+      z: "a0",
+      createdBy: "u1",
+      createdAt: 1,
+      fill: "transparent",
+      stroke: "#1b1c1f",
+      strokeWidth: 2,
+    };
+    const objB: BoardObject = {
+      ...objA,
+      id: "b",
+      x: 500,
+      y: 500,
+    };
+
+    index.upsert(objA);
+    index.upsert(objB);
+    expect(index.size()).toBe(2);
+    expect(index.queryBBox({ minX: 0, minY: 0, maxX: 100, maxY: 100 }).has("a")).toBe(true);
+    expect(index.queryBBox({ minX: 0, minY: 0, maxX: 100, maxY: 100 }).has("b")).toBe(false);
+
+    // Move objA far away; dirtyBox should cover both old and new locations
+    const movedA: BoardObject = { ...objA, x: 900, y: 900 };
+    const dirty = index.upsert(movedA);
+    expect(dirty.minX).toBeLessThanOrEqual(7);
+    expect(dirty.maxX).toBeGreaterThanOrEqual(953);
+    expect(index.queryBBox({ minX: 0, minY: 0, maxX: 100, maxY: 100 }).size).toBe(0);
+    expect(index.queryBBox({ minX: 880, minY: 880, maxX: 980, maxY: 980 }).has("a")).toBe(true);
+
+    const removed = index.remove("a");
+    expect(removed).not.toBeNull();
+    expect(index.size()).toBe(1);
+    expect(index.remove("missing")).toBeNull();
+  });
 });

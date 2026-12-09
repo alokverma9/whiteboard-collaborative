@@ -384,4 +384,65 @@ describe("BoardWsProvider", () => {
     expect(computeReconnectDelayMs(3, 500, 30_000, () => 1)).toBe(4000);
     expect(computeReconnectDelayMs(10, 500, 30_000, () => 1)).toBe(30_000);
   });
+
+  it("batches multiple remote updates arriving in the same frame into a single doc transaction", async () => {
+    const doc = createBoardDoc({ clientId: 101, initializeMeta: false });
+    const peerDoc = createBoardDoc({ clientId: 303, initializeMeta: false });
+    const sockets: FakeWebSocket[] = [];
+
+    const provider = new BoardWsProvider({
+      boardId: "01930000-0000-7000-8000-000000000010",
+      doc,
+      fetchTicket: () =>
+        Promise.resolve({
+          ticket: "t-batch",
+          expiresAt: "2026-12-08T12:00:00Z",
+          wsUrl:
+            "ws://127.0.0.1:8080/ws/boards/01930000-0000-7000-8000-000000000010?ticket=t-batch",
+        }),
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    provider.connect();
+    await flushMicrotasks();
+    const ws = requireDefined(sockets[0], "ws");
+    ws.simulateOpen();
+    ws.simulateMessage(requireDefined(encodeSyncStep1(Y.encodeStateVector(peerDoc)), "step1"));
+    ws.simulateMessage(requireDefined(encodeSyncStep2(new Uint8Array([0, 0])), "step2"));
+
+    let observerCalls = 0;
+    doc.getMap("objects").observeDeep(() => {
+      observerCalls += 1;
+    });
+
+    for (let i = 0; i < 20; i += 1) {
+      const prevSv = Y.encodeStateVector(peerDoc);
+      createObject(peerDoc, {
+        id: `batch-obj-${String(i)}`,
+        type: "rect",
+        x: i * 10,
+        y: 0,
+        w: 20,
+        h: 20,
+        rotation: 0,
+        createdBy: "peer",
+        fill: "transparent",
+        stroke: "#1b1c1f",
+        strokeWidth: 2,
+      });
+      const delta = Y.encodeStateAsUpdate(peerDoc, prevSv);
+      ws.simulateMessage(requireDefined(encodeUpdate(delta), `update-${String(i)}`));
+    }
+
+    // Before the frame flushes, updates are buffered; after advancing one frame, all 20 apply in 1 transaction.
+    expect(observerCalls).toBe(0);
+    vi.advanceTimersByTime(20);
+    expect(observerCalls).toBe(1);
+    expect(readAllObjects(doc).valid).toHaveLength(20);
+    provider.dispose();
+  });
 });

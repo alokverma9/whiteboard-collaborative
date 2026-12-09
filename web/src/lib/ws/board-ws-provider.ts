@@ -59,6 +59,7 @@ const MIN_BATCH_MS = 16;
 const MAX_BATCH_MS = 50;
 const DEFAULT_BATCH_MS = 25;
 const DEFAULT_MAX_PENDING_UPDATES = 512;
+const DEFAULT_MAX_PENDING_REMOTE_UPDATES = 512;
 const DEFAULT_BASE_RECONNECT_MS = 500;
 const DEFAULT_MAX_RECONNECT_MS = 30_000;
 const EMPTY_YJS_UPDATE_V1 = new Uint8Array([0, 0]);
@@ -117,6 +118,9 @@ export class BoardWsProvider {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private batchTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingUpdates: Uint8Array[] = [];
+  private remoteBatchTimer: ReturnType<typeof setTimeout> | null = null;
+  private remoteBatchRafId: number | null = null;
+  private pendingRemoteUpdates: Uint8Array[] = [];
   private reconnectAttempt = 0;
   private sentStep2 = false;
   private receivedStep2 = false;
@@ -221,7 +225,9 @@ export class BoardWsProvider {
     this.intentionalDisconnect = true;
     this.clearReconnectTimer();
     this.clearBatchTimer();
+    this.clearRemoteBatchTimer();
     this.pendingUpdates = [];
+    this.pendingRemoteUpdates = [];
     this.abortTicketFetch();
     this.closeActiveSocket(1000, "client disconnect");
     this.setStatus("disconnected");
@@ -460,7 +466,7 @@ export class BoardWsProvider {
         return;
       }
       case FrameType.SyncStep2: {
-        this.applyRemoteUpdate(frame.payload);
+        this.applyRemoteUpdateImmediate(frame.payload);
         this.receivedStep2 = true;
         this.maybeCompleteSync();
         return;
@@ -494,11 +500,74 @@ export class BoardWsProvider {
     }
   }
 
-  private applyRemoteUpdate(payload: Uint8Array): void {
+  private applyRemoteUpdateImmediate(payload: Uint8Array): void {
+    this.flushRemoteUpdates();
     try {
       Y.applyUpdate(this.doc, payload, REMOTE_ORIGIN);
     } catch {
       this.onFrameDropped?.("invalid_yjs_update");
+    }
+  }
+
+  private applyRemoteUpdate(payload: Uint8Array): void {
+    this.pendingRemoteUpdates.push(payload);
+    if (this.pendingRemoteUpdates.length >= DEFAULT_MAX_PENDING_REMOTE_UPDATES) {
+      this.flushRemoteUpdates();
+      return;
+    }
+    if (this.remoteBatchRafId === null && this.remoteBatchTimer === null) {
+      if (typeof requestAnimationFrame === "function") {
+        this.remoteBatchRafId = requestAnimationFrame(() => {
+          this.remoteBatchRafId = null;
+          this.flushRemoteUpdates();
+        });
+      } else {
+        this.remoteBatchTimer = setTimeout(() => {
+          this.remoteBatchTimer = null;
+          this.flushRemoteUpdates();
+        }, 16);
+      }
+    }
+  }
+
+  private flushRemoteUpdates(): void {
+    this.clearRemoteBatchTimer();
+    if (this.disposed || this.pendingRemoteUpdates.length === 0) {
+      return;
+    }
+    const batch = this.pendingRemoteUpdates;
+    this.pendingRemoteUpdates = [];
+
+    if (batch.length === 1) {
+      const single = batch[0];
+      if (single === undefined) return;
+      try {
+        Y.applyUpdate(this.doc, single, REMOTE_ORIGIN);
+      } catch {
+        this.onFrameDropped?.("invalid_yjs_update");
+      }
+      return;
+    }
+
+    this.doc.transact(() => {
+      for (const update of batch) {
+        try {
+          Y.applyUpdate(this.doc, update, REMOTE_ORIGIN);
+        } catch {
+          this.onFrameDropped?.("invalid_yjs_update");
+        }
+      }
+    }, REMOTE_ORIGIN);
+  }
+
+  private clearRemoteBatchTimer(): void {
+    if (this.remoteBatchRafId !== null && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.remoteBatchRafId);
+      this.remoteBatchRafId = null;
+    }
+    if (this.remoteBatchTimer !== null) {
+      clearTimeout(this.remoteBatchTimer);
+      this.remoteBatchTimer = null;
     }
   }
 

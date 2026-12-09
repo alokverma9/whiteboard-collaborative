@@ -19,9 +19,9 @@ Collaborative whiteboards often degrade on large boards, lose edits on flaky net
 |---|---|
 | ![Collaborative canvas editor in light theme](docs/assets/editor-collab.png) | ![Collaborative canvas editor in dark theme](docs/assets/editor-collab-dark.png) |
 
-| Boards Dashboard |
-|---|
-| ![Boards dashboard](docs/assets/dashboard.png) |
+| Light Theme (Boards Dashboard) | Dark Theme (Boards Dashboard) |
+|---|---|
+| ![Boards dashboard in light theme](docs/assets/dashboard.png) | ![Boards dashboard in dark theme](docs/assets/dashboard-dark.png) |
 
 ## Architecture
 

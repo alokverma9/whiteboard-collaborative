@@ -109,7 +109,9 @@ export function ExportDialog({
     >
       <div className="space-y-4">
         <fieldset className="space-y-2">
-          <legend className="type-caption font-medium text-ink">{EXPORT_CONTENT.formatLabel}</legend>
+          <legend className="type-caption font-medium text-ink">
+            {EXPORT_CONTENT.formatLabel}
+          </legend>
           <div className="grid grid-cols-3 gap-2">
             {(["png", "svg", "pdf"] as const).map((opt) => {
               const selected = format === opt;
@@ -180,7 +182,9 @@ export function ExportDialog({
 
         {format === "png" && (
           <fieldset className="space-y-2">
-            <legend className="type-caption font-medium text-ink">{EXPORT_CONTENT.scaleLabel}</legend>
+            <legend className="type-caption font-medium text-ink">
+              {EXPORT_CONTENT.scaleLabel}
+            </legend>
             <div className="grid grid-cols-3 gap-2">
               {EXPORT_CONTENT.scales.map((s) => {
                 const selected = scale === s;

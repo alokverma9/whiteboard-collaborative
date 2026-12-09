@@ -482,8 +482,7 @@ export const LIMIT_CONTENT = {
   objectLimit: (n: number) =>
     `This board has reached its ${String(n)}-object limit. Delete some objects or upgrade to keep drawing.`,
   planGatedFeature: (feature: string, plan: string) => `${feature} is available on ${plan}.`,
-  readOnlyDowngrade:
-    "This board is read-only because it exceeds your current plan's board limit.",
+  readOnlyDowngrade: "This board is read-only because it exceeds your current plan's board limit.",
   upgradeCta: "Upgrade",
   seePlansCta: "See plans",
 } as const;

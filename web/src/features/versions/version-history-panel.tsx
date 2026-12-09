@@ -161,9 +161,7 @@ export function VersionHistoryPanel({
               <p className="type-body font-medium text-ink">
                 {VERSION_HISTORY_CONTENT.planGatedTitle}
               </p>
-              <p className="type-caption text-ink-muted">
-                {VERSION_HISTORY_CONTENT.planGatedBody}
-              </p>
+              <p className="type-caption text-ink-muted">{VERSION_HISTORY_CONTENT.planGatedBody}</p>
               <Link
                 to="/pricing"
                 className="inline-flex h-8 items-center justify-center rounded-md bg-accent px-3 type-caption font-medium text-white transition-colors hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
@@ -309,9 +307,7 @@ export function VersionHistoryPanel({
         }}
         title={
           confirmTarget !== null
-            ? VERSION_HISTORY_CONTENT.restoreConfirmTitle(
-                resolveVersionDisplayLabel(confirmTarget),
-              )
+            ? VERSION_HISTORY_CONTENT.restoreConfirmTitle(resolveVersionDisplayLabel(confirmTarget))
             : ""
         }
       >

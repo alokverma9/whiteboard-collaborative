@@ -275,7 +275,13 @@ export async function startRealtimeTestHarness({
     }
     execFileSync(
       "psql",
-      [databaseUrl, "-v", "ON_ERROR_STOP=1", "-c", `UPDATE users SET plan = '${plan}' WHERE id = '${userId}';`],
+      [
+        databaseUrl,
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-c",
+        `UPDATE users SET plan = '${plan}' WHERE id = '${userId}';`,
+      ],
       { stdio: "pipe" },
     );
   }

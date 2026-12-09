@@ -348,7 +348,10 @@ export function WorkspacesPage() {
                     <>
                       <ul className="mt-3 divide-y divide-hairline">
                         {auditQuery.data.items.map((entry) => (
-                          <li key={entry.id} className="flex items-center justify-between gap-4 py-2.5">
+                          <li
+                            key={entry.id}
+                            className="flex items-center justify-between gap-4 py-2.5"
+                          >
                             <div>
                               <p className="type-body text-ink">{entry.action}</p>
                               <p className="type-caption text-ink-muted">

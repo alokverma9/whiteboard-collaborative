@@ -172,7 +172,10 @@ export interface ApiClient {
     signal?: AbortSignal,
   ) => Promise<AuditLogListResponse>;
   createCheckoutSession: (input: CheckoutSessionInput) => Promise<BillingUrlResponse>;
-  createPortalSession: (subject?: { type: "user" | "workspace"; id: string }) => Promise<BillingUrlResponse>;
+  createPortalSession: (subject?: {
+    type: "user" | "workspace";
+    id: string;
+  }) => Promise<BillingUrlResponse>;
 }
 
 export function normalizeBaseUrl(rawUrl: string | undefined): string {
@@ -405,15 +408,11 @@ export function createApiClient({
         },
       ),
     createVersion: (boardId, label) =>
-      requestJson(
-        `/api/v1/boards/${encodeURIComponent(boardId)}/versions`,
-        BoardVersionSchema,
-        {
-          auth: true,
-          method: "POST",
-          body: { label },
-        },
-      ),
+      requestJson(`/api/v1/boards/${encodeURIComponent(boardId)}/versions`, BoardVersionSchema, {
+        auth: true,
+        method: "POST",
+        body: { label },
+      }),
     getVersionSnapshot: async (boardId, versionId, signal) => {
       const response = await requestRaw(
         `/api/v1/boards/${encodeURIComponent(boardId)}/versions/${encodeURIComponent(versionId)}/snapshot`,
@@ -479,7 +478,8 @@ export function createApiClient({
       );
     },
     listAuditLog: (workspaceId, cursor, signal) => {
-      const search = cursor !== undefined && cursor !== null ? `?cursor=${encodeURIComponent(cursor)}` : "";
+      const search =
+        cursor !== undefined && cursor !== null ? `?cursor=${encodeURIComponent(cursor)}` : "";
       return requestJson(
         `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/audit-log${search}`,
         AuditLogListResponseSchema,

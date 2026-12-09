@@ -79,7 +79,7 @@ jobs:
         env:
           DATABASE_URL: postgres://inkroom:inkroom@127.0.0.1:5432/inkroom
         run: |
-          cargo run -p inkroom-server -- migrate
+          SQLX_OFFLINE=true cargo run -p inkroom-server -- migrate
           cargo sqlx prepare --check --workspace -- --all-targets
 
       - name: Run tests

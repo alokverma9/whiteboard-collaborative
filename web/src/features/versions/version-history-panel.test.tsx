@@ -105,7 +105,10 @@ describe("VersionHistoryPanel", () => {
       objectCount: 5,
     };
 
-    const listVersions = vi.fn().mockResolvedValueOnce(initial).mockResolvedValueOnce([created, ...initial]);
+    const listVersions = vi
+      .fn()
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce([created, ...initial]);
     const createVersion = vi.fn().mockResolvedValue(created);
     const restoreVersion = vi.fn().mockResolvedValue({
       restoredVersionId: created.id,
@@ -113,10 +116,7 @@ describe("VersionHistoryPanel", () => {
     });
     const onPreview = vi.fn();
 
-    renderPanel(
-      { onPreview },
-      makeApi({ listVersions, createVersion, restoreVersion }),
-    );
+    renderPanel({ onPreview }, makeApi({ listVersions, createVersion, restoreVersion }));
 
     expect(await screen.findByText(/Auto checkpoint · .* · 3 objects/)).toBeVisible();
 
@@ -159,19 +159,13 @@ describe("VersionHistoryPanel", () => {
       },
     ];
 
-    renderPanel(
-      { myRole: "editor" },
-      makeApi({ listVersions: () => Promise.resolve(versions) }),
-    );
+    renderPanel({ myRole: "editor" }, makeApi({ listVersions: () => Promise.resolve(versions) }));
     expect(await screen.findByTestId("version-name-input")).toBeVisible();
     expect(screen.queryByTestId(`restore-version-${versionId}`)).toBeNull();
 
     cleanup();
 
-    renderPanel(
-      { myRole: "viewer" },
-      makeApi({ listVersions: () => Promise.resolve(versions) }),
-    );
+    renderPanel({ myRole: "viewer" }, makeApi({ listVersions: () => Promise.resolve(versions) }));
     expect(await screen.findByText(/Checkpoint · .* · 2 objects/)).toBeVisible();
     expect(screen.queryByTestId("version-name-input")).toBeNull();
     expect(screen.queryByTestId(`restore-version-${versionId}`)).toBeNull();

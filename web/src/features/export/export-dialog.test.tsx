@@ -56,15 +56,12 @@ describe("ExportDialog", () => {
     await user.click(screen.getByTestId("export-download-submit"));
 
     await waitFor(() => {
-      expect(apiClient.exportBoard).toHaveBeenCalledWith(
-        "11111111-1111-4111-8111-111111111111",
-        {
-          format: "svg",
-          scope: "all",
-          scale: 1,
-          background: "dark",
-        },
-      );
+      expect(apiClient.exportBoard).toHaveBeenCalledWith("11111111-1111-4111-8111-111111111111", {
+        format: "svg",
+        scope: "all",
+        scale: 1,
+        background: "dark",
+      });
     });
     expect(onOpenChange).toHaveBeenCalledWith(false);
     vi.unstubAllGlobals();

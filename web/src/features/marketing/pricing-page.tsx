@@ -66,8 +66,10 @@ export function PricingPage() {
   });
 
   const checkoutMutation = useMutation({
-    mutationFn: (vars: { plan: "pro" | "team"; subject: { type: "user" | "workspace"; id: string } }) =>
-      api.createCheckoutSession(vars),
+    mutationFn: (vars: {
+      plan: "pro" | "team";
+      subject: { type: "user" | "workspace"; id: string };
+    }) => api.createCheckoutSession(vars),
     onSuccess: (res) => {
       window.location.assign(res.url);
     },
@@ -106,7 +108,9 @@ export function PricingPage() {
               portalMutation.mutate();
             }}
           >
-            {portalMutation.isPending ? BILLING_CONTENT.openingPortal : BILLING_CONTENT.manageBilling}
+            {portalMutation.isPending
+              ? BILLING_CONTENT.openingPortal
+              : BILLING_CONTENT.manageBilling}
           </Button>
         );
       }

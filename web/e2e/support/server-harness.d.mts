@@ -44,10 +44,7 @@ export interface RealtimeTestHarness {
   ) => Promise<CreatedShareLink>;
   readonly createWsTicket: (jwt: string, boardId: string) => Promise<WsTicket>;
   readonly getMetricsText: () => Promise<string>;
-  readonly setUserPlan: (
-    userId: string,
-    plan: "free" | "pro" | "team" | "enterprise",
-  ) => void;
+  readonly setUserPlan: (userId: string, plan: "free" | "pro" | "team" | "enterprise") => void;
   readonly killServer: () => Promise<void>;
   readonly restartServer: () => Promise<void>;
   readonly stop: () => Promise<void>;

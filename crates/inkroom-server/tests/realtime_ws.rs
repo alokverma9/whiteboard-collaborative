@@ -209,9 +209,9 @@ impl LiveServer {
     }
 
     async fn expect_close_code(ws: &mut WsConn) -> u16 {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
         while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+            match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
                 Ok(Some(Ok(WsMsg::Close(Some(frame))))) => return frame.code.into(),
                 Ok(Some(Ok(_))) => {}
                 other => panic!("expected close frame, got {other:?}"),
@@ -649,7 +649,7 @@ async fn ticket_origin_frame_limits_and_metrics_are_enforced(pool: PgPool) {
         max_strikes: 5,
         ..RoomConfig::default()
     };
-    let server = LiveServer::start(pool, cfg, Duration::from_millis(80), 2).await;
+    let server = LiveServer::start(pool, cfg.clone(), Duration::from_millis(80), 2).await;
     let alice = token_for("clerk_sec_alice", "Alice");
     let _ = server.provision_user(&alice).await;
     let board_a = server.create_board(&alice, "Security A").await;
@@ -736,10 +736,14 @@ async fn ticket_origin_frame_limits_and_metrics_are_enforced(pool: PgPool) {
 
     // 8. Per-IP cap (max_per_ip = 2) rejects 3rd simultaneous socket with 4429
     let t_ip1 = server.issue_ticket(&alice, board_a, Some(TEST_AZP)).await;
+    let mut ws1 = server.connect_ws(board_a, &t_ip1, Some(TEST_AZP)).await;
+    sync_client_step(&mut ws1, &Doc::new(), cfg.max_frame_bytes).await;
+
     let t_ip2 = server.issue_ticket(&alice, board_a, Some(TEST_AZP)).await;
+    let mut ws2 = server.connect_ws(board_a, &t_ip2, Some(TEST_AZP)).await;
+    sync_client_step(&mut ws2, &Doc::new(), cfg.max_frame_bytes).await;
+
     let t_ip3 = server.issue_ticket(&alice, board_a, Some(TEST_AZP)).await;
-    let _ws1 = server.connect_ws(board_a, &t_ip1, Some(TEST_AZP)).await;
-    let _ws2 = server.connect_ws(board_a, &t_ip2, Some(TEST_AZP)).await;
     let mut ws3 = server.connect_ws(board_a, &t_ip3, Some(TEST_AZP)).await;
     assert_eq!(LiveServer::expect_close_code(&mut ws3).await, 4429);
 

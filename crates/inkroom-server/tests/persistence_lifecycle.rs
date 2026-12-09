@@ -450,18 +450,38 @@ async fn compaction_and_idle_eviction_roundtrip_and_metrics_return_to_zero(pool:
     let alice_doc = Doc::new();
     sync_with_server(&mut ws_alice, &alice_doc, cfg.max_frame_bytes).await;
 
-    // 4 updates flush as 4 tail rows (> 3) -> triggers compaction.
+    // 4 updates flush as 4 separate tail rows (> 3) -> triggers compaction.
     for i in 1..=4 {
         let upd = insert_object_on_doc(&alice_doc, &format!("k{i}"), "stroke");
         ws_alice
             .send(WsMsg::Binary(encode_raw_yjs_frame(FrameType::Update, &upd)))
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(35)).await;
+        if i < 4 {
+            // Wait for each of the first 3 flushes to land in Postgres so updates
+            // cannot coalesce into <= 3 rows under CI load.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let count: i64 = sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM board_updates WHERE board_id = $1",
+                    )
+                    .bind(board_id.as_uuid())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                    if count >= i {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
     }
 
     // Wait for compaction to record snapshot_key and prune tail rows.
-    let snapshot_key: String = tokio::time::timeout(Duration::from_secs(3), async {
+    let snapshot_key: String = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let row: (Option<String>, i64, i32, i64) = sqlx::query_as(
                 "SELECT snapshot_key, snapshot_update_id, object_count, size_bytes FROM boards WHERE id = $1",
@@ -507,7 +527,7 @@ async fn compaction_and_idle_eviction_roundtrip_and_metrics_return_to_zero(pool:
     tokio::time::sleep(Duration::from_millis(30)).await;
     let _ = ws_alice.close(None).await;
 
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let tail_count: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM board_updates WHERE board_id = $1")
@@ -674,7 +694,7 @@ async fn wait_for_server_barrier(ws: &mut WsConn, max_frame_bytes: usize) {
         .encode(max_frame_bytes)
         .unwrap();
     ws.send(WsMsg::Binary(probe)).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(3), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(Ok(msg)) = ws.next().await {
             if let WsMsg::Binary(bytes) = msg
                 && matches!(

@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+### Added
+
+- Migrations `0008_workspaces_audit.sql` and `0009_billing.sql` adding `workspaces`, `workspace_members`, `audit_log`, `billing_accounts`, and `webhook_events` with deny-all RLS and role revokes (`P17-01`).
+- Workspace management endpoints (`POST /workspaces`, `GET /workspaces`, `GET /workspaces/{id}`, `PUT|DELETE /workspaces/{id}/members/{userId}`) and board membership/plan inheritance for workspace boards (`P17-01`).
+- Append-only `audit_log` writes for workspace, member, board, and version actions, plus admin-only `GET /workspaces/{id}/audit-log` pagination and Workspace Admin UI (`/workspaces`) (`P17-02`).
+- Stripe test-mode billing (`POST /billing/checkout-session`, `POST /billing/portal-session`, `POST /webhooks/stripe`) with constant-time HMAC-SHA256 `Stripe-Signature` verification, 5-minute timestamp tolerance, and `webhook_events` idempotency (`P17-03`).
+- Webhook-only plan transitions; downgrades preserve all boards and enforce read-only (`402 plan_limit_reached` on metadata edits and `viewer` role on WebSocket tickets) for over-limit boards (`P17-04`).
+- Pricing page checkout/portal wiring and Vitest/Rust integration tests covering webhook replay/forged signatures, plan transitions, workspace ACL, and audit entries (`P17-05`, `P17-06`).
+
+## [0.12.0] - 2026-12-09
+
+### Added
+
+- Team workspaces, workspace membership (`admin` / `member`), and board membership inheritance (`member` → `editor`, `admin` → `owner`) with `workspaces`, `workspace_members`, and `audit_log` migrations (`0008_workspaces_audit.sql`) (`P17-01`).
+- Append-only `audit_log` recording for workspace, board, member, version, and billing plan events, with admin-only cursor-paginated `GET /api/v1/workspaces/{id}/audit-log` endpoint and UI (`P17-02`).
+- Stripe test-mode billing (`0009_billing.sql`, `POST /api/v1/billing/checkout-session`, `POST /api/v1/billing/portal-session`, and `POST /api/v1/webhooks/stripe` with HMAC-SHA256 `Stripe-Signature` verification, 5-minute tolerance, and `webhook_events` idempotency) (`P17-03`).
+- Webhook-only plan transitions where plan downgrades make over-limit boards read-only without deleting any boards (`P17-04`).
+- Pricing page Stripe checkout/portal wiring, `/workspaces` admin & audit UI, and integration/Vitest tests (`P17-05`, `P17-06`).
+
 ## [0.8.0] - 2026-12-09
 
 ### Added

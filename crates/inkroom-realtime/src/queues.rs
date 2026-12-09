@@ -182,6 +182,15 @@ impl LossyQueue {
         dropped
     }
 
+    /// Non-blocking pop of the next queued frame, if any.
+    pub fn try_pop(&self) -> Option<Bytes> {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner.queue.pop_front()
+    }
+
     /// Pop the next queued frame, waiting asynchronously if empty.
     ///
     /// Returns `None` once closed and drained.

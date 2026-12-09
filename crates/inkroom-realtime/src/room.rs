@@ -11,7 +11,7 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use inkroom_core::{
     board::{Action, Role, VersionKind, can},
     ids::{BoardId, UserId},
@@ -30,8 +30,8 @@ use crate::{
     },
     presence::RoomPresence,
     protocol::{
-        ControlCode, ControlMessage, DEFAULT_MAX_FRAME_BYTES, Frame, FrameType, PresenceLocal,
-        decode_yjs_state_vector, decode_yjs_update, encode_raw_yjs_frame,
+        ControlCode, ControlMessage, DEFAULT_MAX_FRAME_BYTES, Frame, FrameType, PresenceBatch,
+        PresenceLocal, decode_yjs_state_vector, decode_yjs_update, encode_raw_yjs_frame,
     },
     queues::{CloseReason, DisconnectSignal, LossyQueue},
 };
@@ -51,7 +51,7 @@ pub struct RoomConfig {
     pub reliable_queue_cap: usize,
     /// Bounded drop-oldest lossy outbound queue capacity per connection (default 64).
     pub lossy_queue_cap: usize,
-    /// Coalesced presence broadcast interval (default 50 ms = 20 Hz).
+    /// Coalesced presence broadcast interval (default 20 ms = 50 Hz).
     pub presence_tick: Duration,
     /// Server WebSocket ping interval (default 20 s).
     pub heartbeat_interval: Duration,
@@ -96,7 +96,7 @@ impl Default for RoomConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             reliable_queue_cap: 256,
             lossy_queue_cap: 64,
-            presence_tick: Duration::from_millis(50),
+            presence_tick: Duration::from_millis(20),
             heartbeat_interval: Duration::from_secs(20),
             heartbeat_timeout: Duration::from_secs(60),
             update_rate_per_sec: 200,
@@ -658,6 +658,8 @@ struct RoomActor {
     connections: HashMap<u32, PeerEntry>,
     next_conn_id: u32,
     presence: RoomPresence,
+    presence_scratch: PresenceBatch,
+    encode_scratch: BytesMut,
     idle_since: Option<tokio::time::Instant>,
 }
 
@@ -713,6 +715,8 @@ impl RoomActor {
             connections: HashMap::new(),
             next_conn_id: 1,
             presence: RoomPresence::new(),
+            presence_scratch: PresenceBatch::default(),
+            encode_scratch: BytesMut::with_capacity(512),
             idle_since: Some(tokio::time::Instant::now()),
         }
     }
@@ -1855,13 +1859,13 @@ impl RoomActor {
             }
             match peer.reliable_tx.try_send(frame.clone()) {
                 Ok(()) => {
-                    metrics::record_frame_out(frame_type);
                     delivered += 1;
                 }
                 Err(_) => overflowed.push(peer_id),
             }
         }
 
+        metrics::record_frames_out(frame_type, delivered as u64);
         metrics::record_broadcast_fanout(delivered);
 
         for slow_id in overflowed {
@@ -1876,6 +1880,7 @@ impl RoomActor {
         };
 
         let mut shared_encoded: Option<Bytes> = None;
+        let mut delivered = 0_u64;
 
         for (&recipient_id, peer) in &self.connections {
             let mentions_self = full_batch.cursors.iter().any(|c| c.conn_id == recipient_id)
@@ -1883,24 +1888,35 @@ impl RoomActor {
                 || full_batch.leaves.contains(&recipient_id);
 
             let frame_bytes = if mentions_self {
-                let Some(filtered) = RoomPresence::filter_for_recipient(&full_batch, recipient_id)
-                else {
+                if !RoomPresence::filter_into(&full_batch, recipient_id, &mut self.presence_scratch)
+                {
                     continue;
-                };
-                let Ok(encoded) =
-                    Frame::PresenceBatch(filtered).encode(self.config.max_frame_bytes)
-                else {
+                }
+                self.encode_scratch.clear();
+                // Encode directly into reusable BytesMut, then split off the encoded slice.
+                if crate::protocol::encode_presence_batch_into(
+                    &self.presence_scratch,
+                    &mut self.encode_scratch,
+                    self.config.max_frame_bytes,
+                )
+                .is_err()
+                {
                     continue;
-                };
-                encoded
+                }
+                self.encode_scratch.split().freeze()
             } else {
                 if shared_encoded.is_none() {
-                    let Ok(encoded) = Frame::PresenceBatch(full_batch.clone())
-                        .encode(self.config.max_frame_bytes)
-                    else {
+                    self.encode_scratch.clear();
+                    if crate::protocol::encode_presence_batch_into(
+                        &full_batch,
+                        &mut self.encode_scratch,
+                        self.config.max_frame_bytes,
+                    )
+                    .is_err()
+                    {
                         return;
-                    };
-                    shared_encoded = Some(encoded);
+                    }
+                    shared_encoded = Some(self.encode_scratch.split().freeze());
                 }
                 let Some(cached) = shared_encoded.as_ref() else {
                     continue;
@@ -1911,8 +1927,9 @@ impl RoomActor {
             if peer.lossy.push_drop_oldest(frame_bytes) {
                 metrics::record_lossy_drop();
             }
-            metrics::record_frame_out(FrameType::PresenceBatch);
+            delivered += 1;
         }
+        metrics::record_frames_out(FrameType::PresenceBatch, delivered);
     }
 
     fn broadcast_control_and_close(

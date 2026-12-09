@@ -17,6 +17,7 @@ use crate::{
 
 const CLOSE_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 const PONG_CHANNEL_CAP: usize = 8;
+const WRITER_BATCH_LIMIT: usize = 16;
 
 /// Transport-neutral WebSocket message passed between `inkroom-server` and `inkroom-realtime`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,9 +118,9 @@ async fn run_writer<Si, E>(
             }
 
             maybe_reliable = reliable_rx.recv() => {
-                if let Some(frame) = maybe_reliable {
-                    if let Err(err) = sink.send(WsMessage::Binary(frame)).await {
-                        tracing::debug!(error = %err, "ws writer reliable send failed");
+                if let Some(first) = maybe_reliable {
+                    if !flush_ws_batch(&mut sink, first, || reliable_rx.try_recv().ok()).await {
+                        tracing::debug!("ws writer reliable batch send failed");
                         disconnect.trigger(CloseReason::GoingAway);
                         break;
                     }
@@ -142,9 +143,9 @@ async fn run_writer<Si, E>(
             }
 
             maybe_lossy = lossy_queue.pop() => {
-                if let Some(frame) = maybe_lossy {
-                    if let Err(err) = sink.send(WsMessage::Binary(frame)).await {
-                        tracing::debug!(error = %err, "ws writer lossy send failed");
+                if let Some(first) = maybe_lossy {
+                    if !flush_ws_batch(&mut sink, first, || lossy_queue.try_pop()).await {
+                        tracing::debug!("ws writer lossy batch send failed");
                         disconnect.trigger(CloseReason::GoingAway);
                         break;
                     }
@@ -171,6 +172,27 @@ async fn run_writer<Si, E>(
         send_close_frame(&mut sink, reason).await;
     }
     let _ = tokio::time::timeout(CLOSE_SEND_TIMEOUT, sink.close()).await;
+}
+
+async fn flush_ws_batch<Si, E, F>(sink: &mut Si, first: Bytes, mut try_next: F) -> bool
+where
+    Si: Sink<WsMessage, Error = E> + Unpin,
+    F: FnMut() -> Option<Bytes>,
+{
+    if sink.feed(WsMessage::Binary(first)).await.is_err() {
+        return false;
+    }
+    let mut count = 1usize;
+    while count < WRITER_BATCH_LIMIT {
+        let Some(next) = try_next() else {
+            break;
+        };
+        if sink.feed(WsMessage::Binary(next)).await.is_err() {
+            return false;
+        }
+        count += 1;
+    }
+    sink.flush().await.is_ok()
 }
 
 async fn send_close_frame<Si, E>(sink: &mut Si, reason: CloseReason)

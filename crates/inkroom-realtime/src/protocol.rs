@@ -506,6 +506,26 @@ pub fn encode_raw_yjs_frame(frame_type: FrameType, payload: &[u8]) -> Bytes {
     buf.freeze()
 }
 
+/// Encode a borrowed [`PresenceBatch`] directly into a reusable [`BytesMut`] buffer.
+pub fn encode_presence_batch_into(
+    batch: &PresenceBatch,
+    out: &mut BytesMut,
+    max_frame_bytes: usize,
+) -> Result<(), CodecError> {
+    let start_len = out.len();
+    out.put_u8(FrameType::PresenceBatch.as_u8());
+    encode_presence_batch(batch, out)?;
+    let written = out.len().saturating_sub(start_len);
+    if written > max_frame_bytes {
+        out.truncate(start_len);
+        return Err(CodecError::FrameTooLarge {
+            len: written,
+            max: max_frame_bytes,
+        });
+    }
+    Ok(())
+}
+
 struct SliceReader<'a> {
     buf: &'a [u8],
 }

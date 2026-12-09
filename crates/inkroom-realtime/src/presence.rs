@@ -58,6 +58,7 @@ pub struct RoomPresence {
     entries: HashMap<u32, PeerPresenceEntry>,
     pending_joins: Vec<PresenceJoin>,
     pending_leaves: Vec<u32>,
+    has_dirty_cursor: bool,
 }
 
 impl RoomPresence {
@@ -189,34 +190,36 @@ impl RoomPresence {
             selection_hash: msg.selection_hash,
         });
         entry.cursor_dirty = true;
+        self.has_dirty_cursor = true;
         true
     }
 
     /// Returns `true` if any joins, leaves, or dirty cursor updates are pending for the next tick.
     pub fn has_pending_work(&self) -> bool {
-        !self.pending_joins.is_empty()
-            || !self.pending_leaves.is_empty()
-            || self.entries.values().any(|e| e.cursor_dirty)
+        self.has_dirty_cursor || !self.pending_joins.is_empty() || !self.pending_leaves.is_empty()
     }
 
-    /// Drain all coalesced joins, leaves, and dirty cursor positions for a 20 Hz tick.
+    /// Drain all coalesced joins, leaves, and dirty cursor positions for the next tick.
     pub fn drain_batch(&mut self) -> Option<PresenceBatch> {
         let mut cursors = Vec::new();
-        for (&conn_id, entry) in &mut self.entries {
-            if entry.cursor_dirty
-                && let Some(c) = entry.cursor
-            {
-                if cursors.len() < MAX_PRESENCE_CURSORS {
-                    cursors.push(PresenceCursor {
-                        conn_id,
-                        x: c.x,
-                        y: c.y,
-                        tool: c.tool,
-                        selection_hash: c.selection_hash,
-                    });
+        if self.has_dirty_cursor {
+            for (&conn_id, entry) in &mut self.entries {
+                if entry.cursor_dirty
+                    && let Some(c) = entry.cursor
+                {
+                    if cursors.len() < MAX_PRESENCE_CURSORS {
+                        cursors.push(PresenceCursor {
+                            conn_id,
+                            x: c.x,
+                            y: c.y,
+                            tool: c.tool,
+                            selection_hash: c.selection_hash,
+                        });
+                    }
+                    entry.cursor_dirty = false;
                 }
-                entry.cursor_dirty = false;
             }
+            self.has_dirty_cursor = false;
         }
 
         let joins = std::mem::take(&mut self.pending_joins);
@@ -268,6 +271,41 @@ impl RoomPresence {
             joins,
             leaves,
         })
+    }
+
+    /// Filter a coalesced batch into a reusable `out` buffer, omitting `recipient_conn_id`.
+    ///
+    /// Returns `false` if nothing remains for `recipient_conn_id`.
+    pub fn filter_into(
+        batch: &PresenceBatch,
+        recipient_conn_id: u32,
+        out: &mut PresenceBatch,
+    ) -> bool {
+        out.cursors.clear();
+        out.cursors.extend(
+            batch
+                .cursors
+                .iter()
+                .copied()
+                .filter(|c| c.conn_id != recipient_conn_id),
+        );
+        out.joins.clear();
+        out.joins.extend(
+            batch
+                .joins
+                .iter()
+                .filter(|j| j.conn_id != recipient_conn_id)
+                .cloned(),
+        );
+        out.leaves.clear();
+        out.leaves.extend(
+            batch
+                .leaves
+                .iter()
+                .copied()
+                .filter(|&id| id != recipient_conn_id),
+        );
+        !(out.cursors.is_empty() && out.joins.is_empty() && out.leaves.is_empty())
     }
 }
 

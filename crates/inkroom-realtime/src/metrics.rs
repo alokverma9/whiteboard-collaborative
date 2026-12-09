@@ -75,7 +75,15 @@ pub fn record_frame_in(frame_type: FrameType) {
 
 /// Record an outbound WebSocket protocol frame.
 pub fn record_frame_out(frame_type: FrameType) {
-    metrics::counter!(WS_FRAMES_OUT_TOTAL, "type" => frame_type_label(frame_type)).increment(1);
+    record_frames_out(frame_type, 1);
+}
+
+/// Record `count` outbound WebSocket protocol frames of `frame_type`.
+pub fn record_frames_out(frame_type: FrameType, count: u64) {
+    if count > 0 {
+        metrics::counter!(WS_FRAMES_OUT_TOTAL, "type" => frame_type_label(frame_type))
+            .increment(count);
+    }
 }
 
 /// Record one dropped frame from a connection's bounded lossy queue.

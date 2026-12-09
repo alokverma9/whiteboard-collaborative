@@ -4,7 +4,7 @@ use std::iter::once;
 
 use axum::{Router, extract::State, http::HeaderName, response::IntoResponse, routing::get};
 use http::{HeaderValue, Request, Uri, header};
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use tower_http::request_id::{MakeRequestId, RequestId};
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 use uuid::Uuid;
@@ -128,7 +128,23 @@ fn is_sensitive_key(key: &str) -> bool {
 
 /// Install the global Prometheus metrics recorder and return its render handle.
 pub fn init_prometheus() -> anyhow::Result<PrometheusHandle> {
-    let handle = PrometheusBuilder::new().install_recorder()?;
+    const LATENCY_BUCKETS: &[f64] = &[
+        0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0,
+    ];
+    let handle = PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            Matcher::Full(inkroom_realtime::metrics::ROOM_UPDATE_APPLY_SECONDS.to_owned()),
+            LATENCY_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(inkroom_realtime::metrics::ROOM_FIRST_JOIN_SECONDS.to_owned()),
+            LATENCY_BUCKETS,
+        )?
+        .set_buckets_for_metric(
+            Matcher::Full(inkroom_realtime::metrics::PERSIST_FLUSH_SECONDS.to_owned()),
+            LATENCY_BUCKETS,
+        )?
+        .install_recorder()?;
     inkroom_realtime::metrics::init_realtime_metrics();
     Ok(handle)
 }

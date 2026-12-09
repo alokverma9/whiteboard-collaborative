@@ -9,6 +9,7 @@ import { LandingPage } from "../features/marketing/landing-page";
 import { PricingPage } from "../features/marketing/pricing-page";
 import { PrivacyPage } from "../features/marketing/privacy-page";
 import { ShareRedeemPage } from "../features/sharing/share-redeem-page";
+import { WorkspacesPage } from "../features/workspaces/workspaces-page";
 import { ApiProvider } from "../lib/api/api-provider";
 import type { ApiClient } from "../lib/api/client";
 import type { AuthSession } from "../lib/auth/auth-context";
@@ -30,6 +31,7 @@ export function AppRoutes() {
         <Route path="/sign-up/*" element={<SignUpPage />} />
         <Route element={<ProtectedRoute />}>
           <Route path="/boards" element={<BoardsDashboard />} />
+          <Route path="/workspaces" element={<WorkspacesPage />} />
           <Route path="/b/:id" element={<BoardEditorPage />} />
           <Route path="/s/:token" element={<ShareRedeemPage />} />
         </Route>

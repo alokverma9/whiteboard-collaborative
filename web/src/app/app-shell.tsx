@@ -4,7 +4,7 @@ import { Link, NavLink, Outlet } from "react-router";
 import { ThemeToggle } from "../components/theme-toggle";
 import { Button } from "../components/ui/button";
 import { useAuthSession } from "../lib/auth/auth-context";
-import { APP_CONTENT, NAV_CONTENT } from "../lib/content/strings";
+import { APP_CONTENT, NAV_CONTENT, WORKSPACE_CONTENT } from "../lib/content/strings";
 
 function NavControls() {
   const { isConfigured, isSignedIn, displayName, signOut } = useAuthSession();
@@ -90,9 +90,14 @@ export function AppShell() {
 
             <nav aria-label="Primary" className="flex items-center gap-1">
               {isSignedIn && (
-                <NavLink to="/boards" className={navLinkClass}>
-                  {NAV_CONTENT.boards}
-                </NavLink>
+                <>
+                  <NavLink to="/boards" className={navLinkClass}>
+                    {NAV_CONTENT.boards}
+                  </NavLink>
+                  <NavLink to="/workspaces" className={navLinkClass}>
+                    {WORKSPACE_CONTENT.navLabel}
+                  </NavLink>
+                </>
               )}
               <NavLink to="/pricing" className={navLinkClass}>
                 {NAV_CONTENT.pricing}

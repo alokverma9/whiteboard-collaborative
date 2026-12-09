@@ -474,3 +474,63 @@ export const EXPORT_CONTENT = {
   pixelCapError: "Export dimensions exceed the 40 MP limit. Try a smaller scale.",
   genericError: "Export failed. Please try again.",
 } as const;
+
+export const LIMIT_CONTENT = {
+  boardLimit: "You've reached the 3-board limit on the Free plan. Upgrade to create more boards.",
+  collaboratorLimit: (n: number) =>
+    `This board has reached its limit of ${String(n)} people. Upgrade to invite more.`,
+  objectLimit: (n: number) =>
+    `This board has reached its ${String(n)}-object limit. Delete some objects or upgrade to keep drawing.`,
+  planGatedFeature: (feature: string, plan: string) => `${feature} is available on ${plan}.`,
+  readOnlyDowngrade:
+    "This board is read-only because it exceeds your current plan's board limit.",
+  upgradeCta: "Upgrade",
+  seePlansCta: "See plans",
+} as const;
+
+export const BILLING_CONTENT = {
+  manageBilling: "Manage billing",
+  openingCheckout: "Opening checkout…",
+  openingPortal: "Opening billing portal…",
+  checkoutSuccessToast: "Subscription updated. Your plan will reflect shortly.",
+  checkoutCanceledToast: "Checkout canceled. No charges were made.",
+  checkoutError: "Unable to start checkout. Please try again.",
+  portalError: "Unable to open billing portal. Please try again.",
+  selectWorkspaceLabel: "Upgrade workspace",
+  personalAccountOption: "Personal account",
+} as const;
+
+export const WORKSPACE_CONTENT = {
+  navLabel: "Workspaces",
+  pageTitle: "Workspaces",
+  pageSubtitle: "Manage team workspaces, members, billing, and audit logs.",
+  createHeading: "New workspace",
+  nameLabel: "Workspace name",
+  namePlaceholder: "Acme Design",
+  slugLabel: "Workspace slug",
+  slugPlaceholder: "acme-design",
+  createButton: "Create workspace",
+  creatingButton: "Creating…",
+  createdToast: (name: string) => `Created workspace "${name}".`,
+  emptyTitle: "No workspaces yet",
+  emptyBody: "Create a workspace to share boards with your team and manage roles.",
+  membersHeading: "Members",
+  addMemberHeading: "Add member",
+  userIdLabel: "User ID",
+  userIdPlaceholder: "Paste user UUID",
+  roleLabel: "Role",
+  roles: {
+    admin: "Admin",
+    member: "Member",
+  },
+  addMemberButton: "Save member",
+  removeMemberButton: "Remove",
+  memberSavedToast: "Workspace member updated.",
+  memberRemovedToast: "Member removed from workspace.",
+  auditHeading: "Audit log",
+  auditEmpty: "No audit events recorded yet.",
+  auditLoadMore: "Load more",
+  auditActorFallback: "System",
+  upgradeTeamButton: "Upgrade to Team",
+  manageBillingButton: "Manage billing",
+} as const;

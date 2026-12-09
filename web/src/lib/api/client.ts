@@ -1,5 +1,7 @@
 import type { z } from "zod";
 import {
+  AuditLogListResponseSchema,
+  BillingUrlResponseSchema,
   BoardMemberListSchema,
   BoardMemberSchema,
   BoardSchema,
@@ -12,11 +14,17 @@ import {
   ProblemDetailsSchema,
   RestoreVersionResponseSchema,
   ShareLinkMetadataListSchema,
+  WorkspaceDetailSchema,
+  WorkspaceListSchema,
+  WorkspaceSchema,
   WsTicketResponseSchema,
+  type AuditLogListResponse,
+  type BillingUrlResponse,
   type Board,
   type BoardMember,
   type BoardScope,
   type BoardVersion,
+  type CheckoutSessionInput,
   type CollaboratorRole,
   type CreateShareLinkInput,
   type CreateShareLinkResponse,
@@ -26,6 +34,9 @@ import {
   type PlansResponse,
   type RestoreVersionResponse,
   type ShareLinkMetadata,
+  type Workspace,
+  type WorkspaceDetail,
+  type WorkspaceRole,
   type WsTicketResponse,
 } from "./types";
 
@@ -123,7 +134,7 @@ export interface ApiClient {
     signal?: AbortSignal,
   ) => Promise<ListBoardsResponse>;
   getBoard: (boardId: string, signal?: AbortSignal) => Promise<Board>;
-  createBoard: (title: string) => Promise<Board>;
+  createBoard: (title: string, workspaceId?: string) => Promise<Board>;
   renameBoard: (boardId: string, title: string) => Promise<Board>;
   deleteBoard: (boardId: string) => Promise<void>;
   listMembers: (boardId: string, signal?: AbortSignal) => Promise<BoardMember[]>;
@@ -150,6 +161,18 @@ export interface ApiClient {
   ) => Promise<Uint8Array>;
   restoreVersion: (boardId: string, versionId: string) => Promise<RestoreVersionResponse>;
   exportBoard: (boardId: string, input: ExportBoardInput, signal?: AbortSignal) => Promise<Blob>;
+  listWorkspaces: (signal?: AbortSignal) => Promise<Workspace[]>;
+  createWorkspace: (name: string, slug: string) => Promise<Workspace>;
+  getWorkspace: (workspaceId: string, signal?: AbortSignal) => Promise<WorkspaceDetail>;
+  putWorkspaceMember: (workspaceId: string, userId: string, role: WorkspaceRole) => Promise<void>;
+  deleteWorkspaceMember: (workspaceId: string, userId: string) => Promise<void>;
+  listAuditLog: (
+    workspaceId: string,
+    cursor?: string | null,
+    signal?: AbortSignal,
+  ) => Promise<AuditLogListResponse>;
+  createCheckoutSession: (input: CheckoutSessionInput) => Promise<BillingUrlResponse>;
+  createPortalSession: (subject?: { type: "user" | "workspace"; id: string }) => Promise<BillingUrlResponse>;
 }
 
 export function normalizeBaseUrl(rawUrl: string | undefined): string {
@@ -280,11 +303,11 @@ export function createApiClient({
         auth: true,
         ...(signal !== undefined ? { signal } : {}),
       }),
-    createBoard: (title) =>
+    createBoard: (title, workspaceId) =>
       requestJson("/api/v1/boards", BoardSchema, {
         auth: true,
         method: "POST",
-        body: { title },
+        body: workspaceId !== undefined ? { title, workspaceId } : { title },
       }),
     renameBoard: (boardId, title) =>
       requestJson(`/api/v1/boards/${encodeURIComponent(boardId)}`, BoardSchema, {
@@ -420,5 +443,63 @@ export function createApiClient({
       });
       return res.blob();
     },
+    listWorkspaces: (signal) =>
+      requestJson("/api/v1/workspaces", WorkspaceListSchema, {
+        auth: true,
+        ...(signal !== undefined ? { signal } : {}),
+      }),
+    createWorkspace: (name, slug) =>
+      requestJson("/api/v1/workspaces", WorkspaceSchema, {
+        auth: true,
+        method: "POST",
+        body: { name, slug },
+      }),
+    getWorkspace: (workspaceId, signal) =>
+      requestJson(`/api/v1/workspaces/${encodeURIComponent(workspaceId)}`, WorkspaceDetailSchema, {
+        auth: true,
+        ...(signal !== undefined ? { signal } : {}),
+      }),
+    putWorkspaceMember: async (workspaceId, userId, role) => {
+      await requestRaw(
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+        {
+          auth: true,
+          method: "PUT",
+          body: { role },
+        },
+      );
+    },
+    deleteWorkspaceMember: async (workspaceId, userId) => {
+      await requestRaw(
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(userId)}`,
+        {
+          auth: true,
+          method: "DELETE",
+        },
+      );
+    },
+    listAuditLog: (workspaceId, cursor, signal) => {
+      const search = cursor !== undefined && cursor !== null ? `?cursor=${encodeURIComponent(cursor)}` : "";
+      return requestJson(
+        `/api/v1/workspaces/${encodeURIComponent(workspaceId)}/audit-log${search}`,
+        AuditLogListResponseSchema,
+        {
+          auth: true,
+          ...(signal !== undefined ? { signal } : {}),
+        },
+      );
+    },
+    createCheckoutSession: (input) =>
+      requestJson("/api/v1/billing/checkout-session", BillingUrlResponseSchema, {
+        auth: true,
+        method: "POST",
+        body: input,
+      }),
+    createPortalSession: (subject) =>
+      requestJson("/api/v1/billing/portal-session", BillingUrlResponseSchema, {
+        auth: true,
+        method: "POST",
+        body: subject !== undefined ? { subject } : {},
+      }),
   };
 }

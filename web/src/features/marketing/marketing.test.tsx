@@ -100,6 +100,14 @@ function makeMockApi(overrides: Partial<ApiClient> = {}): ApiClient {
     getVersionSnapshot: () => Promise.reject(new Error("unused")),
     restoreVersion: () => Promise.reject(new Error("unused")),
     exportBoard: () => Promise.reject(new Error("unused")),
+    listWorkspaces: () => Promise.reject(new Error("unused")),
+    createWorkspace: () => Promise.reject(new Error("unused")),
+    getWorkspace: () => Promise.reject(new Error("unused")),
+    putWorkspaceMember: () => Promise.reject(new Error("unused")),
+    deleteWorkspaceMember: () => Promise.reject(new Error("unused")),
+    listAuditLog: () => Promise.reject(new Error("unused")),
+    createCheckoutSession: () => Promise.reject(new Error("unused")),
+    createPortalSession: () => Promise.reject(new Error("unused")),
     ...overrides,
   };
 }

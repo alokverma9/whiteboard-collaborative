@@ -159,3 +159,66 @@ export interface ExportBoardInput {
   readonly background: ExportBackground;
   readonly versionId?: string | null;
 }
+
+export const WorkspaceRoleSchema = z.enum(["admin", "member"]);
+export type WorkspaceRole = z.infer<typeof WorkspaceRoleSchema>;
+
+export const WorkspaceSchema = z.object({
+  id: z.uuid(),
+  name: z.string(),
+  slug: z.string(),
+  ownerId: z.uuid(),
+  plan: PlanTierSchema,
+  myRole: WorkspaceRoleSchema,
+  memberCount: z.number().int().nonnegative(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type Workspace = z.infer<typeof WorkspaceSchema>;
+
+export const WorkspaceListSchema = z.array(WorkspaceSchema);
+
+export const WorkspaceMemberSchema = z.object({
+  userId: z.uuid(),
+  displayName: z.string(),
+  avatarUrl: z.string().nullable(),
+  role: WorkspaceRoleSchema,
+  createdAt: z.string(),
+});
+export type WorkspaceMember = z.infer<typeof WorkspaceMemberSchema>;
+
+export const WorkspaceDetailSchema = WorkspaceSchema.extend({
+  members: z.array(WorkspaceMemberSchema),
+});
+export type WorkspaceDetail = z.infer<typeof WorkspaceDetailSchema>;
+
+export const AuditLogEntrySchema = z.object({
+  id: z.number().int(),
+  actorId: z.uuid().nullable(),
+  actorDisplayName: z.string().nullable(),
+  workspaceId: z.uuid().nullable(),
+  boardId: z.uuid().nullable(),
+  action: z.string(),
+  metadata: z.record(z.string(), z.unknown()),
+  createdAt: z.string(),
+});
+export type AuditLogEntry = z.infer<typeof AuditLogEntrySchema>;
+
+export const AuditLogListResponseSchema = z.object({
+  items: z.array(AuditLogEntrySchema),
+  nextCursor: z.string().nullable(),
+});
+export type AuditLogListResponse = z.infer<typeof AuditLogListResponseSchema>;
+
+export const BillingUrlResponseSchema = z.object({
+  url: z.string().min(1),
+});
+export type BillingUrlResponse = z.infer<typeof BillingUrlResponseSchema>;
+
+export interface CheckoutSessionInput {
+  readonly plan: "pro" | "team";
+  readonly subject: {
+    readonly type: "user" | "workspace";
+    readonly id: string;
+  };
+}

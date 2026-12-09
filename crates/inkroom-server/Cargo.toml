@@ -11,10 +11,17 @@ description = "HTTP/WebSocket server binary for Inkroom."
 [lints]
 workspace = true
 
+[features]
+default = ["alloc-mimalloc"]
+alloc-mimalloc = ["dep:mimalloc"]
+alloc-jemalloc = ["dep:tikv-jemallocator"]
+dhat-heap = ["dep:dhat"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
 bytes.workspace = true
+dhat = { workspace = true, optional = true }
 futures-util.workspace = true
 governor.workspace = true
 http.workspace = true
@@ -27,6 +34,7 @@ inkroom-store.workspace = true
 jsonwebtoken.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+mimalloc = { workspace = true, optional = true }
 moka.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -36,6 +44,7 @@ serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tikv-jemallocator = { workspace = true, optional = true }
 time.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

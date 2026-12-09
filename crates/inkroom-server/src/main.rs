@@ -14,6 +14,22 @@ use inkroom_store::{PoolConfig, connect_pool, run_migrations};
 use secrecy::ExposeSecret;
 use tokio::net::TcpListener;
 
+#[cfg(feature = "dhat-heap")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+#[cfg(all(not(feature = "dhat-heap"), feature = "alloc-mimalloc"))]
+#[global_allocator]
+static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(all(
+    not(feature = "dhat-heap"),
+    not(feature = "alloc-mimalloc"),
+    feature = "alloc-jemalloc"
+))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CliCommand {
     Serve,
@@ -22,6 +38,9 @@ enum CliCommand {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    #[cfg(feature = "dhat-heap")]
+    let _dhat_profiler = dhat::Profiler::new_heap();
+
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

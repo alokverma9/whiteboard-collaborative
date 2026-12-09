@@ -59,7 +59,9 @@ pre-apply; object-count check post-apply disconnects the offender and makes the 
 
 **D-019 — Cloudflare Pages for web; Rust server on a VM** · Accepted · Workers/Durable Objects cannot give native tokio + allocator control.
 
-**D-020 — Allocator undecided** · Open · Start with mimalloc; P18 benchmarks against jemalloc (RSS drift, p99) and records the winner here.
+**D-020 — Production allocator: `mimalloc`** · Accepted · 2026-12-09 ·
+Benchmarked `mimalloc` (`0.1.52`) vs `tikv-jemallocator` (`0.8.0`) at 50 rooms × 10 clients (500 connections, 60s, 5 draws/s, 20 cursors/s):
+`mimalloc` achieved lower tail latency (`153.09 ms` vs `171.26 ms` broadcast E2E p99; `142.85 ms` vs `152.06 ms` cursor E2E p99; `0.272 ms` mean server apply), while `tikv-jemallocator` used ~22.8% less peak RSS (`136.26 MiB` vs `176.41 MiB`). Both are well below the `400 MiB` PRD §6 cap, so `mimalloc` is selected as the default `#[global_allocator]` (`alloc-mimalloc` feature; `alloc-jemalloc` retained as a compile-time feature flag).
 
 **D-021 — Production deployment is the last phase** · Accepted · Everything must run fully locally first (user requirement).
 

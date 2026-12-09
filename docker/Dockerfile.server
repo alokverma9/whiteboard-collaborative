@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1
+
+FROM rust:1.99.1-slim-bookworm@sha256:f2c004e3d2d8b547e8cf7ffbc29205385f4e71d23e53e4e383065db5e9f822cd AS builder
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    cmake \
+    pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY crates/ crates/
+COPY migrations/ migrations/
+COPY .sqlx/ .sqlx/
+
+ENV SQLX_OFFLINE=true
+RUN cargo build --release --locked -p inkroom-server
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 inkroom \
+    && useradd --system --uid 10001 --gid inkroom --no-create-home --shell /usr/sbin/nologin inkroom \
+    && mkdir -p /var/lib/inkroom/blobs \
+    && chown -R inkroom:inkroom /var/lib/inkroom
+
+WORKDIR /app
+COPY --from=builder /app/target/release/inkroom-server /usr/local/bin/inkroom-server
+COPY --from=builder /app/migrations /app/migrations
+
+USER inkroom:inkroom
+
+ENV HTTP_BIND=0.0.0.0:8080
+ENV METRICS_BIND=0.0.0.0:9090
+ENV BLOB_STORE_URL=file:///var/lib/inkroom/blobs
+
+EXPOSE 8080 9090
+
+ENTRYPOINT ["/usr/local/bin/inkroom-server"]

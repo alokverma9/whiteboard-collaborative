@@ -1,0 +1,28 @@
+# OSV-Scanner configuration for Inkroom (P19-03).
+# Only unmaintained-crate informational notices with no upstream fix are ignored here;
+# all CVEs and fixable advisories remain active and fail CI.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-06-10
+reason = "chrono 0.4.45 unmaintained notice; transitive via sqlx-core with no fixed version available."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0542"
+effectiveUntil = 2027-06-10
+reason = "humantime 2.4.0 unmaintained notice; transitive via prometheus/criterion with no fixed version available."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0206"
+effectiveUntil = 2027-06-10
+reason = "rustybuzz 0.20.1 unmaintained notice; transitive via usvg 0.45.1 / svg2pdf with no fixed version available."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0215"
+effectiveUntil = 2027-06-10
+reason = "smallstr 0.3.1 unmaintained notice; transitive via yrs 0.28.2 with no fixed version available."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+effectiveUntil = 2027-06-10
+reason = "ttf-parser 0.25.1 unmaintained notice; transitive via usvg 0.45.1 / svg2pdf with no fixed version available."

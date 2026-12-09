@@ -1,0 +1,10 @@
+title = "Inkroom Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allowlist synthetic Clerk test publishable key in Playwright config (base64 of inkroom.clerk.accounts.dev$)"
+commits = ["fc8472e9d0aa33de4235d946ce26e7e5a2bc2927"]
+paths = ['''^web/playwright\.config\.ts$''']
+regexes = ['''pk_test_aW5rcm9vbS5jbGVyay5hY2NvdW50cy5kZXYk''']

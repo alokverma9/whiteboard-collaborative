@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT\n                b.id, b.owner_id, b.workspace_id, b.title, b.visibility,\n                b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,\n                b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,\n                m.role\n            FROM boards b\n            INNER JOIN board_members m ON m.board_id = b.id\n            WHERE m.user_id = $1\n              AND b.deleted_at IS NULL\n              AND (\n                  $2 = 'all'\n                  OR ($2 = 'owned' AND m.role = 'owner')\n                  OR ($2 = 'shared' AND m.role <> 'owner')\n              )\n              AND (\n                  $3::timestamptz IS NULL\n                  OR b.updated_at < $3\n                  OR (b.updated_at = $3 AND b.id < $4)\n              )\n            ORDER BY b.updated_at DESC, b.id DESC\n            LIMIT $5\n            ",
+  "query": "\n            SELECT\n                b.id, b.owner_id, b.workspace_id, b.title, b.visibility,\n                b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,\n                b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,\n                CASE\n                    WHEN m.role = 'owner' OR wm.role = 'admin' THEN 'owner'\n                    WHEN m.role = 'editor' OR wm.role = 'member' THEN 'editor'\n                    ELSE 'viewer'\n                END AS \"role!\"\n            FROM boards b\n            LEFT JOIN board_members m ON m.board_id = b.id AND m.user_id = $1\n            LEFT JOIN workspace_members wm ON wm.workspace_id = b.workspace_id AND wm.user_id = $1\n            WHERE (m.user_id IS NOT NULL OR wm.user_id IS NOT NULL)\n              AND b.deleted_at IS NULL\n              AND (\n                  $2 = 'all'\n                  OR ($2 = 'owned' AND (m.role = 'owner' OR wm.role = 'admin'))\n                  OR ($2 = 'shared' AND COALESCE(m.role, '') <> 'owner' AND COALESCE(wm.role, '') <> 'admin')\n              )\n              AND (\n                  $3::timestamptz IS NULL\n                  OR b.updated_at < $3\n                  OR (b.updated_at = $3 AND b.id < $4)\n              )\n            ORDER BY b.updated_at DESC, b.id DESC\n            LIMIT $5\n            ",
   "describe": {
     "columns": [
       {
@@ -159,14 +159,9 @@
       },
       {
         "ordinal": 14,
-        "name": "role",
+        "name": "role!",
         "type_info": "Text",
-        "origin": {
-          "Table": {
-            "table": "board_members",
-            "name": "role"
-          }
-        }
+        "origin": "Expression"
       }
     ],
     "parameters": {
@@ -193,8 +188,8 @@
       false,
       false,
       true,
-      false
+      null
     ]
   },
-  "hash": "994a1ceec6ee15adf52a4818a0060778999e3edf4e2769b6b03e0e753264612e"
+  "hash": "7eb22d6600d1d46af4d15902ad3ac40736e902ce3e9320bb46393dffdb1a53f5"
 }

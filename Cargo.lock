@@ -1660,6 +1660,7 @@ dependencies = [
  "bytes",
  "inkroom-core",
  "object_store",
+ "serde_json",
  "sqlx",
  "subtle",
  "thiserror",

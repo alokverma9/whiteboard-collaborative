@@ -5,9 +5,11 @@
 #![forbid(unsafe_code)]
 
 pub mod base64url;
+pub mod billing;
 pub mod board;
 pub mod ids;
 pub mod plans;
+pub mod workspace;
 
 /// Returns the crate version string for smoke checks.
 pub fn crate_version() -> &'static str {

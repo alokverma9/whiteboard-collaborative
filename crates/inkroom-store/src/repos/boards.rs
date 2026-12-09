@@ -5,6 +5,7 @@ use inkroom_core::{
     board::{BoardVisibility, Role, normalize_board_title},
     ids::{BoardId, UserId, WorkspaceId},
     plans::{PlanTier, effective_plan},
+    workspace::WorkspaceRole,
 };
 use sqlx::{PgExecutor, PgPool};
 use time::OffsetDateTime;
@@ -219,8 +220,10 @@ struct RawAuthorizedBoardRow {
     updated_at: OffsetDateTime,
     last_active_at: OffsetDateTime,
     deleted_at: Option<OffsetDateTime>,
-    role: String,
+    board_role: Option<String>,
+    workspace_role: Option<String>,
     owner_plan: String,
+    workspace_plan: Option<String>,
 }
 
 impl TryFrom<RawBoardRow> for Board {
@@ -275,8 +278,21 @@ impl TryFrom<RawAuthorizedBoardRow> for AuthorizedBoardContext {
     type Error = StoreError;
 
     fn try_from(row: RawAuthorizedBoardRow) -> Result<Self, Self::Error> {
-        let role = row.role.parse()?;
+        let board_role: Option<Role> = row.board_role.as_deref().map(str::parse).transpose()?;
+        let ws_role: Option<Role> = row
+            .workspace_role
+            .as_deref()
+            .map(str::parse::<WorkspaceRole>)
+            .transpose()?
+            .map(WorkspaceRole::inherited_board_role);
+        let role = match (board_role, ws_role) {
+            (Some(b), Some(w)) => b.max(w),
+            (Some(b), None) => b,
+            (None, Some(w)) => w,
+            (None, None) => return Err(StoreError::NotFound),
+        };
         let owner_plan = row.owner_plan.parse()?;
+        let workspace_plan = row.workspace_plan.as_deref().map(str::parse).transpose()?;
         let board = Board::try_from(RawBoardRow {
             id: row.id,
             owner_id: row.owner_id,
@@ -296,7 +312,7 @@ impl TryFrom<RawAuthorizedBoardRow> for AuthorizedBoardContext {
         Ok(Self {
             board,
             role,
-            effective_plan: effective_plan(owner_plan, None),
+            effective_plan: effective_plan(owner_plan, workspace_plan),
         })
     }
 }
@@ -373,18 +389,50 @@ impl BoardRepo {
         .ok_or(StoreError::NotFound)?;
 
         let owner_plan: PlanTier = owner_plan_str.parse()?;
-        let limits = effective_plan(owner_plan, None).limits();
 
-        let owned_count = sqlx::query_scalar!(
-            r#"
-            SELECT COUNT(*) AS "count!"
-            FROM boards
-            WHERE owner_id = $1 AND deleted_at IS NULL
-            "#,
-            input.owner_id.as_uuid(),
-        )
-        .fetch_one(&mut *tx)
-        .await?;
+        let (workspace_plan, owned_count) = if let Some(ws_id) = workspace_uuid {
+            let ws_plan_str = sqlx::query_scalar!(
+                r#"
+                SELECT w.plan
+                FROM workspaces w
+                INNER JOIN workspace_members wm ON wm.workspace_id = w.id
+                WHERE w.id = $1 AND wm.user_id = $2
+                FOR UPDATE
+                "#,
+                ws_id,
+                input.owner_id.as_uuid(),
+            )
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::NotFound)?;
+
+            let ws_plan: PlanTier = ws_plan_str.parse()?;
+            let ws_count = sqlx::query_scalar!(
+                r#"
+                SELECT COUNT(*) AS "count!"
+                FROM boards
+                WHERE workspace_id = $1 AND deleted_at IS NULL
+                "#,
+                ws_id,
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            (Some(ws_plan), ws_count)
+        } else {
+            let personal_count = sqlx::query_scalar!(
+                r#"
+                SELECT COUNT(*) AS "count!"
+                FROM boards
+                WHERE owner_id = $1 AND workspace_id IS NULL AND deleted_at IS NULL
+                "#,
+                input.owner_id.as_uuid(),
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            (None, personal_count)
+        };
+
+        let limits = effective_plan(owner_plan, workspace_plan).limits();
 
         if !limits.allows_board_creation(owned_count.cast_unsigned()) {
             return Err(StoreError::PlanLimitReached);
@@ -497,13 +545,17 @@ impl BoardRepo {
                 b.id, b.owner_id, b.workspace_id, b.title, b.visibility,
                 b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,
                 b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,
-                m.role,
-                owner.plan AS owner_plan
+                m.role AS "board_role?",
+                wm.role AS "workspace_role?",
+                owner.plan AS owner_plan,
+                w.plan AS "workspace_plan?"
             FROM boards b
             INNER JOIN users owner ON owner.id = b.owner_id
-            INNER JOIN board_members m ON m.board_id = b.id
+            LEFT JOIN workspaces w ON w.id = b.workspace_id
+            LEFT JOIN board_members m ON m.board_id = b.id AND m.user_id = $2
+            LEFT JOIN workspace_members wm ON wm.workspace_id = b.workspace_id AND wm.user_id = $2
             WHERE b.id = $1
-              AND m.user_id = $2
+              AND (m.user_id IS NOT NULL OR wm.user_id IS NOT NULL)
               AND b.deleted_at IS NULL
               AND owner.deleted_at IS NULL
             "#,
@@ -514,6 +566,56 @@ impl BoardRepo {
         .await?;
 
         row.map(AuthorizedBoardContext::try_from).transpose()
+    }
+
+    /// Returns `true` if `board` exceeds `effective_plan`'s `max_boards` cap (making it read-only
+    /// after a plan downgrade without deleting any data).
+    pub async fn is_board_over_plan_limit<'e, E>(
+        executor: E,
+        board: &Board,
+        effective_plan: PlanTier,
+    ) -> Result<bool, StoreError>
+    where
+        E: PgExecutor<'e>,
+    {
+        let Some(max_boards) = effective_plan.limits().max_boards else {
+            return Ok(false);
+        };
+
+        let earlier_count = if let Some(ws_id) = board.workspace_id {
+            sqlx::query_scalar!(
+                r#"
+                SELECT COUNT(*) AS "count!"
+                FROM boards
+                WHERE workspace_id = $1
+                  AND deleted_at IS NULL
+                  AND (created_at < $2 OR (created_at = $2 AND id < $3))
+                "#,
+                ws_id.as_uuid(),
+                board.created_at,
+                board.id.as_uuid(),
+            )
+            .fetch_one(executor)
+            .await?
+        } else {
+            sqlx::query_scalar!(
+                r#"
+                SELECT COUNT(*) AS "count!"
+                FROM boards
+                WHERE owner_id = $1
+                  AND workspace_id IS NULL
+                  AND deleted_at IS NULL
+                  AND (created_at < $2 OR (created_at = $2 AND id < $3))
+                "#,
+                board.owner_id.as_uuid(),
+                board.created_at,
+                board.id.as_uuid(),
+            )
+            .fetch_one(executor)
+            .await?
+        };
+
+        Ok(earlier_count.cast_unsigned() >= u64::from(max_boards))
     }
 
     /// List active boards where `user_id` is a member, ordered by most recently updated.
@@ -559,15 +661,20 @@ impl BoardRepo {
                 b.id, b.owner_id, b.workspace_id, b.title, b.visibility,
                 b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,
                 b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,
-                m.role
+                CASE
+                    WHEN m.role = 'owner' OR wm.role = 'admin' THEN 'owner'
+                    WHEN m.role = 'editor' OR wm.role = 'member' THEN 'editor'
+                    ELSE 'viewer'
+                END AS "role!"
             FROM boards b
-            INNER JOIN board_members m ON m.board_id = b.id
-            WHERE m.user_id = $1
+            LEFT JOIN board_members m ON m.board_id = b.id AND m.user_id = $1
+            LEFT JOIN workspace_members wm ON wm.workspace_id = b.workspace_id AND wm.user_id = $1
+            WHERE (m.user_id IS NOT NULL OR wm.user_id IS NOT NULL)
               AND b.deleted_at IS NULL
               AND (
                   $2 = 'all'
-                  OR ($2 = 'owned' AND m.role = 'owner')
-                  OR ($2 = 'shared' AND m.role <> 'owner')
+                  OR ($2 = 'owned' AND (m.role = 'owner' OR wm.role = 'admin'))
+                  OR ($2 = 'shared' AND COALESCE(m.role, '') <> 'owner' AND COALESCE(wm.role, '') <> 'admin')
               )
               AND (
                   $3::timestamptz IS NULL

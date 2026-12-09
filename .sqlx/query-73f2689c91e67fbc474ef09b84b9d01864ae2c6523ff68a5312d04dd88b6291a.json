@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n            SELECT\n                b.id, b.owner_id, b.workspace_id, b.title, b.visibility,\n                b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,\n                b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,\n                m.role,\n                owner.plan AS owner_plan\n            FROM boards b\n            INNER JOIN users owner ON owner.id = b.owner_id\n            INNER JOIN board_members m ON m.board_id = b.id\n            WHERE b.id = $1\n              AND m.user_id = $2\n              AND b.deleted_at IS NULL\n              AND owner.deleted_at IS NULL\n            ",
+  "query": "\n            SELECT\n                b.id, b.owner_id, b.workspace_id, b.title, b.visibility,\n                b.snapshot_key, b.snapshot_update_id, b.object_count, b.size_bytes,\n                b.schema_version, b.created_at, b.updated_at, b.last_active_at, b.deleted_at,\n                m.role AS \"board_role?\",\n                wm.role AS \"workspace_role?\",\n                owner.plan AS owner_plan,\n                w.plan AS \"workspace_plan?\"\n            FROM boards b\n            INNER JOIN users owner ON owner.id = b.owner_id\n            LEFT JOIN workspaces w ON w.id = b.workspace_id\n            LEFT JOIN board_members m ON m.board_id = b.id AND m.user_id = $2\n            LEFT JOIN workspace_members wm ON wm.workspace_id = b.workspace_id AND wm.user_id = $2\n            WHERE b.id = $1\n              AND (m.user_id IS NOT NULL OR wm.user_id IS NOT NULL)\n              AND b.deleted_at IS NULL\n              AND owner.deleted_at IS NULL\n            ",
   "describe": {
     "columns": [
       {
@@ -159,7 +159,7 @@
       },
       {
         "ordinal": 14,
-        "name": "role",
+        "name": "board_role?",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -170,11 +170,33 @@
       },
       {
         "ordinal": 15,
+        "name": "workspace_role?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workspace_members",
+            "name": "role"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
         "name": "owner_plan",
         "type_info": "Text",
         "origin": {
           "Table": {
             "table": "users",
+            "name": "plan"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "workspace_plan?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "workspaces",
             "name": "plan"
           }
         }
@@ -201,9 +223,11 @@
       false,
       false,
       true,
+      true,
+      true,
       false,
-      false
+      true
     ]
   },
-  "hash": "977bab204582e5054bebe1f248948b18d8d6cb4ac57705461ffd5a4db3406eff"
+  "hash": "73f2689c91e67fbc474ef09b84b9d01864ae2c6523ff68a5312d04dd88b6291a"
 }

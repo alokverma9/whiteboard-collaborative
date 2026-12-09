@@ -404,12 +404,17 @@ async fn rls_is_enabled_with_deny_all_on_every_application_table(pool: PgPool) {
     assert_eq!(
         table_names,
         vec![
+            "audit_log",
+            "billing_accounts",
             "board_members",
             "board_updates",
             "board_versions",
             "boards",
             "share_links",
-            "users"
+            "users",
+            "webhook_events",
+            "workspace_members",
+            "workspaces",
         ]
     );
 

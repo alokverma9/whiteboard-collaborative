@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                SELECT COUNT(*) AS \"count!\"\n                FROM boards\n                WHERE workspace_id = $1\n                  AND deleted_at IS NULL\n                  AND (created_at < $2 OR (created_at = $2 AND id < $3))\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "add2dcf008a509b7b711da02f395db00984906f31426f204cf19ea580f3d7c16"
+}

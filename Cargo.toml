@@ -82,7 +82,7 @@ thiserror = "2.0.21"
 tikv-jemallocator = "0.8.0"
 time = { version = "0.3.55", features = ["formatting", "serde"] }
 tokio = { version = "1.54.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-tungstenite = "0.29.0"
+tokio-tungstenite = "0.30.0"
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tower = "0.5.3"
 tower-http = { version = "0.7.1", features = [
